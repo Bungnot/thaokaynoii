@@ -10,6 +10,7 @@ import csv
 import threading
 import time
 import sqlite3
+import json
 import math
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
@@ -41,10 +42,10 @@ EASYSLIP_API_KEY = os.getenv("EASYSLIP_API_KEY", "").strip()
 EASYSLIP_VERIFY_URL = "https://api.easyslip.com/v2/verify/bank"
 
 # Account shown by command "บช"
-ACCOUNT_NUMBER = os.getenv("TARGET_ACCOUNT_NUMBER", "9778789082").strip()
-ACCOUNT_BANK = os.getenv("TARGET_ACCOUNT_BANK", "กรุงเทพ").strip()
-ACCOUNT_BANK_SHORT = os.getenv("TARGET_ACCOUNT_BANK_SHORT", "BBL").strip()
-ACCOUNT_NAME = os.getenv("TARGET_ACCOUNT_NAME", "ธนะวัฒน์ ครองยุติ").strip()
+ACCOUNT_NUMBER = os.getenv("TARGET_ACCOUNT_NUMBER", "").strip()
+ACCOUNT_BANK = os.getenv("TARGET_ACCOUNT_BANK", "").strip()
+ACCOUNT_BANK_SHORT = os.getenv("TARGET_ACCOUNT_BANK_SHORT", "").strip()
+ACCOUNT_NAME = os.getenv("TARGET_ACCOUNT_NAME", "").strip()
 
 # Maximum image size supported by EasySlip V2 = 4 MB
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -67,29 +68,28 @@ DATA_DIR = (
     if HAS_RAILWAY_VOLUME
     else os.path.join(os.path.dirname(__file__), "data")
 )
-os.makedirs(DATA_DIR, exist_ok=True)
+ON_RAILWAY = any(os.getenv(key) for key in (
+    "RAILWAY_PROJECT_ID", "RAILWAY_ENVIRONMENT_ID", "RAILWAY_SERVICE_ID", "RAILWAY_PUBLIC_DOMAIN"
+))
+_DB_INITIALIZED = False
+
+
+def _storage_attached():
+    if HAS_RAILWAY_VOLUME:
+        return os.path.isdir(VOLUME_MOUNT_PATH)
+    return not ON_RAILWAY
+
+
+if not ON_RAILWAY and not HAS_RAILWAY_VOLUME:
+    os.makedirs(DATA_DIR, exist_ok=True)
 
 SQLITE_PATH = os.path.join(DATA_DIR, "bot.db")
 
 # =========================
 # PEH / เปะ (เฉพาะฟีเจอร์นี้จากไฟล์อ้างอิง)
 # =========================
-_DEFAULT_ADMIN_UIDS = {
-    "U255dd67c1fef32fb0eae127149c7cadc",
-    "Uf7e207bfdd69d8e41806436fa7a86c14",
-    "U163186c5013c8f1e4820291b7b1d86bd",
-    "Uc2013ea8397da6d19cbe0f931a04c949",
-    "U2f156aa5effee7c1ee349b9320a35381"
-}
-
-# ถ้าตั้ง ADMIN_UIDS ใน Railway จะใช้ค่าจาก Railway แทนค่าเดิม
-# รูปแบบ: Uxxxx,Uyyyy,Uzzzz
-_admin_env = os.getenv("ADMIN_UIDS", "").strip()
-ADMIN_UIDS = (
-    {uid.strip() for uid in _admin_env.split(",") if uid.strip()}
-    if _admin_env
-    else _DEFAULT_ADMIN_UIDS
-)
+# Bootstrap admins from Railway. Existing persistent admins remain in SQLite.
+ADMIN_UIDS = {uid.strip() for uid in os.getenv("ADMIN_UIDS", "").split(",") if uid.strip()}
 
 
 TARGET_GROUP_NAME = os.getenv(
@@ -150,6 +150,8 @@ def _claim_private_image_slot(user_id: str) -> bool:
 
 def get_db():
     """เปิด SQLite ที่อยู่บน Railway Volume"""
+    if not _storage_attached() or (_DB_INITIALIZED and not os.path.isfile(SQLITE_PATH)):
+        raise sqlite3.OperationalError("Persistent storage unavailable")
     conn = sqlite3.connect(
         SQLITE_PATH,
         timeout=20,
@@ -166,6 +168,7 @@ def get_db():
 
 def init_db():
     """สร้างฐานข้อมูลถาวรบน Volume"""
+    global _DB_INITIALIZED
     conn = None
     try:
         conn = get_db()
@@ -235,19 +238,35 @@ def init_db():
             room TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL)""")
         cur.execute("""CREATE TABLE IF NOT EXISTS peh_events (
             room TEXT, event_id TEXT, PRIMARY KEY(room,event_id))""")
+        # Additive migration. Existing receipts and score rows remain intact.
+        if "amount_satang" not in {r["name"] for r in cur.execute("PRAGMA table_info(used_slips)")}:
+            cur.execute("ALTER TABLE used_slips ADD COLUMN amount_satang INTEGER")
+        cur.execute("""CREATE TABLE IF NOT EXISTS slip_review (
+            trans_ref TEXT PRIMARY KEY, day TEXT NOT NULL, reason TEXT NOT NULL
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS slip_review_day ON slip_review(day)")
+        cur.execute("""CREATE TABLE IF NOT EXISTS slip_jobs (
+            event_id TEXT PRIMARY KEY, day TEXT NOT NULL, state TEXT NOT NULL,
+            updated INTEGER NOT NULL, response TEXT, trans_ref TEXT
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS slip_jobs_day ON slip_jobs(day,state)")
+        cur.execute("CREATE INDEX IF NOT EXISTS slip_jobs_age ON slip_jobs(updated)")
+        cur.execute("CREATE INDEX IF NOT EXISTS history_name_date ON peh_history(name,recorded DESC,id DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS slip_date_idx ON used_slips(slip_date)")
         cur.execute("CREATE INDEX IF NOT EXISTS score_room ON peh_scores(room,id)")
         cur.execute("CREATE INDEX IF NOT EXISTS history_room ON peh_history(room,id)")
         conn.commit()
         cur.close()
 
+        _DB_INITIALIZED = True
         storage_type = "Railway Volume" if HAS_RAILWAY_VOLUME else "local non-persistent storage"
         print(
             f"[DB] SQLite ready: {SQLITE_PATH} "
             f"({storage_type}), admins={len(ADMIN_UIDS)}"
         )
     except Exception as exc:
-        print("[DB] SQLite init error:", exc)
+        _DB_INITIALIZED = False
+        print("[DB] SQLite init error:", type(exc).__name__)
         if conn:
             conn.rollback()
     finally:
@@ -477,53 +496,146 @@ def _verified_amount(data: dict) -> int:
     return amount
 
 
-def claim_trans_ref(data: dict) -> bool:
-    """Commit before showing success. Concurrent deliveries share the UNIQUE constraint."""
+def _account_digits(value):
+    # Never infer a full account from the visible suffix of a masked account.
+    digits = re.sub(r"[\s-]", "", str(value or ""))
+    return digits if re.fullmatch(r"[0-9]{6,20}", digits) else ""
+
+
+def _recipient_error(matched):
+    if matched is None:
+        return "account_not_match"
+    if not isinstance(matched, dict) or not isinstance(matched.get("bank"), dict):
+        return "unconfirmed_account"
+    expected = _account_digits(ACCOUNT_NUMBER)
+    received = _account_digits(matched.get("bankNumber"))
+    bank = str(matched["bank"].get("shortCode") or "").strip().upper()
+    if not (expected and received and bank and ACCOUNT_BANK_SHORT):
+        return "unconfirmed_account"
+    if bank != ACCOUNT_BANK_SHORT.upper() or received != expected:
+        return "account_not_match"
+    return None
+
+
+def claim_trans_ref(data: dict, job=None, message=None) -> bool:
+    """Store the accepted slip and its pending LINE notification in one transaction."""
     raw = data["rawSlip"]
     trans_ref = raw["transRef"].strip()
-    if not trans_ref:
-        raise ValueError("missing reference")
+    if not trans_ref or _recipient_error(data.get("matchedAccount")):
+        raise ValueError("invalid verified receipt")
     amount = _verified_amount(data)
     sender, receiver = raw.get("sender") or {}, raw.get("receiver") or {}
     with closing(get_db()) as db, db:
         cur = db.execute("""
             INSERT INTO used_slips
                 (trans_ref, amount, sender_name, sender_bank,
-                 receiver_name, receiver_bank, slip_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                 receiver_name, receiver_bank, slip_date, amount_satang)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(trans_ref) DO NOTHING
         """, (trans_ref, amount / 100, get_party_name(sender),
               (sender.get("bank") or {}).get("short") or "",
               get_party_name(receiver), (receiver.get("bank") or {}).get("short") or "",
-              str(raw["date"]).strip()))
-        return cur.rowcount == 1
+              parse_slip_datetime_th(raw["date"]).isoformat(), amount))
+        if cur.rowcount != 1:
+            return False
+        db.execute("DELETE FROM slip_review WHERE trans_ref=?", (trans_ref,))
+        if job:
+            _stage_reply(db, job, message, trans_ref)
+        return True
 
 
-def deposit_summary(day):
-    """Filter by the transfer's Thai calendar date, including legacy ISO timestamps."""
-    # The date printed before a UTC offset can be a day earlier or later.
+def _review_slip(ref, day, reason):
+    """An external duplicate flag alone must never create credit."""
+    with closing(get_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM used_slips WHERE trans_ref=?", (ref,)).fetchone():
+            return error_flex("duplicate_slip")
+        db.execute("INSERT OR IGNORE INTO slip_review VALUES(?,?,?)", (ref, day.isoformat(), reason))
+    return error_flex(reason)
+
+
+def deposit_summary(day, *, with_review=False):
+    # The date before a timezone offset may be a day earlier or later.
     start = (day - timedelta(days=1)).isoformat()
     end = (day + timedelta(days=2)).isoformat()
-    total = count = 0
+    total = count = legacy = 0
+    issues = []
     with closing(get_db()) as db:
-        for row in db.execute("""
-                SELECT slip_date, amount FROM used_slips
-                WHERE slip_date >= ? AND slip_date < ? AND trim(trans_ref) <> ''
-            """, (start, end)):
+        db.execute("BEGIN")
+        rows = db.execute("""
+            SELECT trans_ref, slip_date, amount, amount_satang FROM used_slips
+            WHERE slip_date >= ? AND slip_date < ? ORDER BY slip_date
+        """, (start, end))
+        for row in rows:
             stamp = parse_slip_datetime_th(row["slip_date"])
-            if stamp is not None and stamp.date() == day:
-                total += _amount_satang(row["amount"])
-                count += 1
-    return count, total
+            if stamp is None or stamp.date() != day:
+                continue
+            ref = row["trans_ref"]
+            try:
+                cents = row["amount_satang"]
+                is_legacy = cents is None
+                if is_legacy:
+                    cents = _amount_satang(row["amount"])
+                if type(cents) is not int or cents <= 0 or not str(ref or "").strip():
+                    raise ValueError("invalid stored slip")
+            except (ValueError, InvalidOperation, TypeError):
+                issues.append((ref or "ไม่มีเลขอ้างอิง", "ข้อมูลยอดเดิมไม่สมบูรณ์"))
+                continue
+            total += cents
+            legacy += int(is_legacy)
+            count += 1
+        if not with_review:
+            return count, total
+        for ref, reason in db.execute("""
+            SELECT trans_ref,reason FROM slip_review AS r WHERE day=?
+              AND NOT EXISTS (SELECT 1 FROM used_slips u WHERE u.trans_ref=r.trans_ref)
+            ORDER BY trans_ref
+        """, (day.isoformat(),)):
+            issues.append((ref, ERROR_TEXTS[reason][0]))
+        notifications = []
+        for key, ref, state in db.execute("""
+            SELECT event_id,trans_ref,state FROM slip_jobs WHERE day=? AND state!='sent'
+            AND (state IN ('retry','failed') OR updated < ?) ORDER BY updated
+        """, (day.isoformat(), int(time.time()) - 120)):
+            label = "ตรวจค้าง" if state == "checking" else "ยังไม่ยืนยันการแจ้งผล"
+            notifications.append((ref or "งาน " + key[-12:], label))
+    return count, total, legacy, issues, notifications
+
+
+def review_message(day, page):
+    _, _, _, issues, notices = deposit_summary(day, with_review=True)
+    items = issues + notices
+    pages = max(1, (len(items) + 9) // 10)
+    if page < 1 or page > pages:
+        return text_message(f"เลือกหน้าที่ 1 ถึง {pages}")
+    lines = [f"ตรวจยอด {day:%d/%m/%Y}  •  หน้า {page}/{pages}",
+             f"ยอดรอตรวจ {len(issues)} รายการ · การแจ้งผล {len(notices)} งาน"]
+    for ref, label in items[(page-1)*10:page*10]:
+        lines.append(f"• {label}\n  {str(ref)[:128]}")
+    if items:
+        lines.append("เทียบเลขอ้างอิงกับรายการธนาคารก่อนดำเนินการ ห้ามบวกซ้ำจากการแจ้งผลไม่สำเร็จ")
+    if page < pages:
+        lines.append(f"หน้าถัดไป พิมพ์ ตรวจยอด {day.isoformat()} {page+1}")
+    return text_message("\n".join(lines))
 
 
 def deposit_flex() -> dict:
     now = datetime.now(THAI_TZ)
-    count, total = deposit_summary(now.date())
+    count, total, legacy, issues, notices = deposit_summary(now.date(), with_review=True)
     baht = f"{total // 100:,}.{total % 100:02d}"
     date_text = f"{now.day:02d}/{now.month:02d}/{now.year + 543}"
+    title = "ยอดฝากวันนี้" if not issues else "ยอดฝากวันนี้ (บางส่วน)"
+    notes = []
+    if issues:
+        notes.append(f"ยังไม่รวม {len(issues)} รายการรอตรวจ")
+    if notices:
+        notes.append(f"รอตรวจการแจ้งผล {len(notices)} งาน")
+    if issues or notices:
+        notes.append("พิมพ์ ตรวจยอด เพื่อดูรายละเอียด")
+    if legacy:
+        notes.append(f"รวมข้อมูลเดิม {legacy} รายการที่ไม่ได้เก็บเลขบัญชีผู้รับเต็ม")
     return {
-        "type": "flex", "altText": f"ยอดฝากวันนี้ {baht} บาท • {count:,} รายการ",
+        "type": "flex", "altText": f"{title} {baht} บาท • {count:,} รายการ",
         "contents": {
             "type": "bubble", "size": "mega",
             "body": {
@@ -540,7 +652,7 @@ def deposit_flex() -> dict:
                         ],
                     },
                     {"type": "separator", "color": "#304058", "margin": "lg"},
-                    {"type": "text", "text": "ยอดฝากวันนี้", "color": "#F7F9FF",
+                    {"type": "text", "text": title, "color": "#F7F9FF",
                      "weight": "bold", "size": "lg", "margin": "lg"},
                     {"type": "text", "text": f"฿{baht}", "size": "xxl",
                      "color": "#FFCB65", "weight": "bold", "margin": "sm", "wrap": True},
@@ -556,6 +668,8 @@ def deposit_flex() -> dict:
                     {"type": "separator", "color": "#304058", "margin": "lg"},
                     {"type": "text", "text": f"00:00 – {now:%H:%M} น. ตามเวลาไทย",
                      "size": "sm", "color": "#BBC8DC", "margin": "md", "wrap": True},
+                    *[{"type":"text", "text":note, "size":"sm", "color":"#FFCB65",
+                       "margin":"sm", "wrap":True} for note in notes],
                     {"type": "text", "text": "รวมเฉพาะสลิปที่บอทตรวจผ่านและบันทึกแล้ว",
                      "size": "xs", "color": "#BBC8DC", "margin": "sm", "wrap": True},
                 ],
@@ -596,31 +710,35 @@ def line_headers():
 
 
 def reply_line(reply_token: str, messages: list):
+    if len(messages) > 5:
+        raise ValueError("Split messages before replying")
     url = "https://api.line.me/v2/bot/message/reply"
     payload = {
         "replyToken": reply_token,
-        "messages": messages[:5],
+        "messages": messages,
     }
 
     resp = requests.post(
         url,
         headers=line_headers(),
-        json=payload,
+        data=_json_bytes(payload),
         timeout=15,
     )
 
     if not resp.ok:
-        print("[LINE] reply failed:", resp.status_code, resp.text)
+        print("[LINE] reply failed:", resp.status_code)
 
     return resp
 
 
 def push_line(to: str, messages: list):
     """ส่ง push message (ไม่ต้องใช้ replyToken)"""
+    if len(messages) > 5:
+        raise ValueError("Split messages before sending")
     url = "https://api.line.me/v2/bot/message/push"
     payload = {
         "to": to,
-        "messages": messages[:5],
+        "messages": messages,
     }
 
     resp = requests.post(
@@ -631,7 +749,7 @@ def push_line(to: str, messages: list):
     )
 
     if not resp.ok:
-        print("[LINE] push failed:", resp.status_code, resp.text)
+        print("[LINE] push failed:", resp.status_code)
 
     return resp
 
@@ -983,6 +1101,18 @@ def success_flex(data: dict) -> dict:
 
 
 ERROR_TEXTS = {
+    "duplicate_unconfirmed": (
+        "รอตรวจยอดกับแอดมิน",
+        "EasySlip เคยตรวจสลิปนี้ แต่บอทยังไม่พบยอดที่บันทึกไว้ กรุณาแจ้งแอดมินพร้อมเลขอ้างอิง ไม่ต้องโอนซ้ำ",
+    ),
+    "unconfirmed_account": (
+        "ยังยืนยันบัญชีผู้รับไม่ได้",
+        "ข้อมูลธนาคารหรือเลขบัญชีผู้รับไม่ครบ กรุณาแจ้งแอดมินเพื่อตรวจยอด ไม่ต้องโอนซ้ำ",
+    ),
+    "check_interrupted": (
+        "การตรวจสลิปถูกขัดจังหวะ",
+        "กรุณาแจ้งแอดมินเพื่อตรวจสอบเลขอ้างอิง ไม่ต้องโอนซ้ำ",
+    ),
     "slip_wrong_date": (
         "สลิปไม่ใช่ของวันนี้",
         "ระบบรับเฉพาะสลิปที่โอนภายในวันนี้เท่านั้น",
@@ -1045,7 +1175,7 @@ ERROR_TEXTS = {
     ),
     "account_not_match": (
         "บัญชีผู้รับไม่ตรง",
-        "ระบบจับคู่บัญชีผู้รับกับบัญชีที่ลงทะเบียนไว้ไม่ได้ กรุณาให้แอดมินตรวจสอบก่อน ไม่ต้องโอนซ้ำ",
+        "บัญชีผู้รับไม่ตรงกับบัญชีฝากของบอทหรือบัญชีที่ลงทะเบียนไว้ กรุณาให้แอดมินตรวจสอบก่อน ไม่ต้องโอนซ้ำ",
     ),
     "amount_not_match": (
         "จำนวนเงินไม่ตรง",
@@ -1081,7 +1211,7 @@ def error_flex(code: str, detail: str = "") -> dict:
     if normalized == "duplicate_slip":
         badge = "!"
         header = "#E53935"
-    elif normalized in {"slip_wrong_date", "slip_pending", "slip_not_found", "qrcode_not_found",
+    elif normalized in {"duplicate_unconfirmed","unconfirmed_account","check_interrupted","slip_wrong_date", "slip_pending", "slip_not_found", "qrcode_not_found",
                         "incomplete_slip", "easyslip_unavailable", "easyslip_invalid_response"}:
         badge = "!"
         header = "#F59E0B"
@@ -1182,7 +1312,7 @@ def _line_get_json(url: str):
         resp = requests.get(
             url,
             headers={"Authorization": f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}"},
-            timeout=10,
+            timeout=3,
         )
         if resp.ok:
             return resp.json()
@@ -1257,6 +1387,7 @@ def _save_user_to_txt(uid: str, display_name: str):
         data = _load_users_txt()
 
         if data.get(uid) == display_name:
+            _upsert_line_user_db(uid, display_name)
             return
 
         data[uid] = display_name
@@ -1277,12 +1408,12 @@ def _save_user_to_txt(uid: str, display_name: str):
             except Exception:
                 pass
 
-    # เก็บลง PostgreSQL อีกชั้น เพื่อไม่หายหลัง reboot/redeploy
+    # เก็บลง SQLite อีกชั้น เพื่อไม่หายหลัง reboot/redeploy
     _upsert_line_user_db(uid, display_name)
 
 
 def _search_uid_by_name(name_query: str, limit: int = 10):
-    """ค้นชื่อจาก PostgreSQL ก่อน แล้ว fallback ไป oa_users.txt"""
+    """ค้นชื่อจาก SQLite ก่อน แล้ว fallback ไป oa_users.txt"""
     raw_query = (name_query or "").strip()
     query = raw_query.casefold()
 
@@ -1292,7 +1423,7 @@ def _search_uid_by_name(name_query: str, limit: int = 10):
     results = []
     seen = set()
 
-    # 1) PostgreSQL (ถาวร)
+    # 1) SQLite (ถาวร)
     for uid, name in _search_users_db(raw_query, limit=limit):
         if uid not in seen:
             results.append((uid, name))
@@ -1502,6 +1633,59 @@ def score_history_flex() -> dict:
     }
 
 
+def _history_summary(db):
+    # Only five rows per camp leave SQLite. Counts still cover the entire history.
+    rows = db.execute("""
+        WITH ranked AS (
+            SELECT name,result,recorded,id,
+                row_number() OVER (PARTITION BY name ORDER BY julianday(recorded) DESC,id DESC) AS n,
+                max(id) OVER (PARTITION BY name) AS revision,
+                count(*) OVER (PARTITION BY name) AS total,
+                sum(result='win') OVER (PARTITION BY name) AS win,
+                sum(result='lose') OVER (PARTITION BY name) AS lose,
+                sum(result='draw') OVER (PARTITION BY name) AS draw,
+                sum(result='pending') OVER (PARTITION BY name) AS pending
+            FROM peh_history
+        ) SELECT * FROM ranked WHERE n<=5 ORDER BY julianday(recorded) DESC,id DESC
+    """)
+    groups = {}
+    for row in rows:
+        name = row["name"]
+        if name not in groups:
+            groups[name] = {key:row[key] for key in ("name","revision","total","win","lose","draw","pending")}
+            groups[name].update(latest=row["id"], items=[])
+        groups[name]["items"].append([name, row["result"], row["recorded"]])
+    return list(groups.values())
+
+
+def _history_detail(db):
+    # The row ID resolves the camp name without putting arbitrary names into URLs.
+    latest = request.args.get("latest", type=int)
+    offset = request.args.get("offset", 0, type=int)
+    kind = request.args.get("result", "")
+    if not latest or not 0 < latest < 2**63 or not 0 <= offset <= 2**31 or kind not in ("","win","lose","draw","pending"):
+        abort(400)
+    db.execute("BEGIN")
+    camp = db.execute("SELECT name FROM peh_history WHERE id=?", (latest,)).fetchone()
+    if not camp:
+        abort(409)
+    name = camp["name"]
+    counts = db.execute("""SELECT count(*), max(id) FROM peh_history WHERE name=?""", (name,)).fetchone()
+    values = [name]
+    if kind:
+        values.append(kind)
+    rows = db.execute(f"""
+        WITH rounds AS (
+            SELECT result,recorded,row_number() OVER (ORDER BY julianday(recorded),id) AS ordinal
+            FROM peh_history WHERE name=?
+        ) SELECT ordinal,result,recorded FROM rounds
+        {"WHERE result=?" if kind else ""}
+        ORDER BY ordinal DESC LIMIT 51 OFFSET ?
+    """, (*values,offset)).fetchall()
+    return jsonify(name=name, total=counts[0], revision=counts[1],
+                   items=[list(row) for row in rows[:50]], more=len(rows)>50)
+
+
 @app.get("/history/<token>")
 def history_page(token):
     with closing(get_db()) as db, db:
@@ -1509,12 +1693,11 @@ def history_page(token):
         if not link:
             abort(404)
         if link[0] != _SHARED_HISTORY_KEY:
-            # Old bookmarks lead to the same shared page as new LINE replies.
             response = redirect(url_for("history_page", token=_shared_history_token(db)))
+        elif "latest" in request.args:
+            response = _history_detail(db)
         else:
-            records = [list(row) for row in db.execute(
-                "SELECT name,result,recorded FROM peh_history ORDER BY id DESC")]
-            response = make_response(render_template("history.html", records=records))
+            response = make_response(render_template("history.html", records=_history_summary(db)))
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Robots-Tag"] = "noindex, nofollow"
@@ -1528,13 +1711,7 @@ PEH_STATUS = {
     "⛔": {"key": "draw", "label": "จาว"},
 }
 
-# จำนวนรายการต่อ 1 หน้าใน Carousel
-# 20 รายการ/หน้า × 4 หน้า × 2 carousel = 120 รายการ
 PEH_ITEMS_PER_PAGE = 20
-
-# LINE Carousel รองรับสูงสุด 12 bubbles ต่อ 1 carousel
-# แต่จำกัดไว้ที่ 4 bubbles (~40KB) เพื่อไม่เกิน 50KB
-# 2 carousel × 4 bubbles × 20 items = 160 รายการสูงสุด
 PEH_MAX_BUBBLES_PER_CAROUSEL = 6
 
 
@@ -1685,14 +1862,14 @@ def _peh_row(number: int, display_text: str, symbol: str | None) -> dict:
             },
             {
                 "type": "text",
-                "text": left_text,
+                "text": left_text or "ไม่ระบุชื่อ",
                 "size": "xs",
                 "wrap": True,
                 "flex": 5,
             },
             {
                 "type": "text",
-                "text": right_text,
+                "text": right_text or "รอผล",
                 "size": "xs",
                 "color": "#24313A",
                 "align": "end",
@@ -1703,7 +1880,7 @@ def _peh_row(number: int, display_text: str, symbol: str | None) -> dict:
 
 
 
-def _peh_page_bubble(page_items, page_no: int, page_total: int, stats: dict, total: int):
+def _peh_page_bubble(page_items, page_no: int, page_total: int, stats: dict, total: int, first_index: int):
     """
     1 bubble = 1 หน้า
     - หน้า 1: แสดงหัว + สรุป ชนะ/แพ้/จาว
@@ -1712,7 +1889,7 @@ def _peh_page_bubble(page_items, page_no: int, page_total: int, stats: dict, tot
     rows = []
 
     for idx, (display_text, symbol) in enumerate(page_items):
-        global_no = (page_no - 1) * PEH_ITEMS_PER_PAGE + idx + 1
+        global_no = first_index + idx + 1
         rows.append(_peh_row(global_no, display_text, symbol))
 
         if idx != len(page_items) - 1:
@@ -1754,7 +1931,7 @@ def _peh_page_bubble(page_items, page_no: int, page_total: int, stats: dict, tot
                     "contents": [
                         {
                             "type": "text",
-                            "text": "สกอบั้งไฟวันนี้",
+                            "text": "สกอรอบปัจจุบัน",
                             "size": "md",
                             "weight": "bold",
                             "color": "#26353D",
@@ -1923,72 +2100,59 @@ def _peh_page_bubble(page_items, page_no: int, page_total: int, stats: dict, tot
 
 
 
-def peh_flex_messages(event: dict) -> list:
-    """
-    คืนค่าเป็น list ของ Flex messages
+def _json_bytes(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    - 20 รายการ / bubble
-    - สูงสุด 6 bubbles / carousel (JSON ไม่เกิน 50 KB)
-    - 120 รายการ = 6 bubbles ใน Flex เดียว
-    - ถ้าเกิน 120 รายการ จะตัดเป็น Flex carousel ชุดถัดไปอัตโนมัติ
-    """
-    key = _source_key(event)
-    items = _scores(key)
+
+def peh_flex_messages(event: dict, first_page=1) -> list:
+    """Budget actual UTF-8 bytes. Never silently discard the end of a score list."""
+    items = _scores(_source_key(event))
+    if not items:
+        return [text_message("📋 ยังไม่มีรายการเปะในห้องนี้")]
     total = len(items)
+    stats, parsed = _peh_build_stats(items)
+    pages = []
+    start = 0
+    while start < total:
+        size = min(PEH_ITEMS_PER_PAGE, total-start)
+        while True:
+            # The eventual page count is <= total. Budget using the longer label.
+            bubble = _peh_page_bubble(parsed[start:start+size], len(pages)+1,
+                                      total, stats, total, first_index=start)
+            if len(_json_bytes(bubble)) <= 28500:
+                break
+            if size == 1:
+                return [text_message(f"รายการที่ {start+1} ยาวเกินขนาดการ์ด LINE")]
+            size = max(1, size//2)
+        pages.append((start, size))
+        start += size
 
-    stats, parsed_items = _peh_build_stats(items)
-
-    # อย่างน้อยให้มี 1 หน้า แม้ยังไม่มีรายการ
-    if not parsed_items:
-        pages = [[]]
-    else:
-        pages = [
-            parsed_items[i:i + PEH_ITEMS_PER_PAGE]
-            for i in range(0, len(parsed_items), PEH_ITEMS_PER_PAGE)
-        ]
-
-    page_total = len(pages)
-
-    bubbles = [
-        _peh_page_bubble(
-            page_items=page_items,
-            page_no=page_no,
-            page_total=page_total,
-            stats=stats,
-            total=total,
-        )
-        for page_no, page_items in enumerate(pages, start=1)
-    ]
-
-    # แบ่ง carousel ละไม่เกิน 12 bubbles ตามข้อจำกัดของ LINE
-    carousel_groups = [
-        bubbles[i:i + PEH_MAX_BUBBLES_PER_CAROUSEL]
-        for i in range(0, len(bubbles), PEH_MAX_BUBBLES_PER_CAROUSEL)
-    ]
-
+    if not 1 <= first_page <= len(pages):
+        return [text_message(f"มี {len(pages)} หน้า กรุณาพิมพ์ สกอ ตามด้วยเลขหน้า")]
+    alt = (f"สกอรอบปัจจุบัน • ชนะ {stats['win']} แพ้ {stats['lose']} "
+           f"จาว {stats['draw']} • รวม {total} รายการ")
     messages = []
-
-    for group_index, group in enumerate(carousel_groups, start=1):
-        if len(group) == 1:
-            contents = group[0]
-        else:
-            contents = {
-                "type": "carousel",
-                "contents": group,
-            }
-
-        messages.append({
-            "type": "flex",
-            "altText": (
-                f"สกอบั้งไฟวันนี้ • "
-                f"ชนะ {stats['win']} แพ้ {stats['lose']} จาว {stats['draw']} "
-                f"• รวม {total} รายการ"
-            ),
-            "contents": contents,
-        })
-
+    page = first_page
+    while page <= len(pages) and len(messages) < 4:
+        group = []
+        while page <= len(pages) and len(group) < PEH_MAX_BUBBLES_PER_CAROUSEL:
+            start, size = pages[page-1]
+            bubble = _peh_page_bubble(parsed[start:start+size], page, len(pages),
+                                      stats, total, first_index=start)
+            candidate = {"type": "carousel", "contents": group + [bubble]}
+            if len(_json_bytes(candidate)) > 48000:
+                break
+            group.append(bubble)
+            page += 1
+        contents = group[0] if len(group) == 1 else {"type": "carousel", "contents": group}
+        messages.append({"type": "flex", "altText": alt, "contents": contents})
+    if page <= len(pages):
+        cmd = f"สกอ {page}"
+        follow = text_message(f"มีทั้งหมด {len(pages)} หน้า ดูต่อพิมพ์ {cmd}")
+        follow["quickReply"] = {"items": [{"type": "action", "action": {
+            "type": "message", "label": f"ดูต่อหน้า {page}", "text": cmd}}]}
+        messages.append(follow)
     return messages
-
 
 
 # =========================
@@ -2042,29 +2206,39 @@ def handle_text(event: dict):
     is_admin = is_admin_uid(user_id)
 
 
-    if text == "ยอดฝาก":
+    review = re.fullmatch(r"ตรวจยอด(?:\s+(\d{4}-\d{2}-\d{2}))?(?:\s+(\d{1,6}))?", text)
+    if text == "ยอดฝาก" or review:
         if not is_admin:
-            message = text_message("คำสั่งยอดฝากใช้ได้เฉพาะแอดมิน")
+            message = text_message("คำสั่งนี้ใช้ได้เฉพาะแอดมิน")
         elif source.get("type") != "user" or source.get("groupId") or source.get("roomId"):
-            message = text_message("กรุณาพิมพ์ ยอดฝาก ในแชทส่วนตัวกับบอทเพื่อดูยอด")
+            message = text_message("กรุณาพิมพ์คำสั่งในแชทส่วนตัวกับบอทเพื่อดูยอด")
         else:
             try:
-                message = deposit_flex()
-            except (sqlite3.Error, ValueError) as exc:
+                if review:
+                    day = datetime.fromisoformat(review[1]).date() if review[1] else datetime.now(THAI_TZ).date()
+                    message = review_message(day, int(review[2] or 1))
+                else:
+                    message = deposit_flex()
+            except (ValueError, OverflowError):
+                message = text_message("กรุณาระบุวันที่ ค.ศ. เช่น ตรวจยอด 2026-12-23")
+            except sqlite3.Error as exc:
                 print("[DB] deposit summary unavailable:", type(exc).__name__)
                 message = text_message("ยังสรุปยอดฝากไม่ได้ กรุณาตรวจสอบฐานข้อมูลและข้อมูลสลิป")
         reply_line(reply_token, [message])
         return
 
-    # ====== UID / ค้น UID ======
-
-    # เก็บ UID + ชื่อของทุกคนที่พิมพ์ข้อความเข้ามาหาบอท
     if user_id:
         try:
-            display_name = _display_name_from_event(event)
-            _save_user_to_txt(user_id, display_name)
+            with closing(get_db()) as db:
+                fresh = db.execute("""SELECT 1 FROM line_users WHERE uid=? AND display_name!=''
+                                      AND updated_at >= datetime('now','-6 hours')""", (user_id,)).fetchone()
+            if not fresh:
+                display_name = _display_name_from_event(event)
+                if display_name:
+                    _save_user_to_txt(user_id, display_name)
         except Exception as exc:
-            print("[UID] capture error:", exc)
+            print("[UID] capture error:", type(exc).__name__)
+
 
     # คำสั่ง "uid" = ดู UID ตัวเอง
     if text.lower() == "uid":
@@ -2296,19 +2470,11 @@ def handle_text(event: dict):
         reply_line(reply_token, [text_message(message)])
         return
 
-    # ====== คำสั่ง "สกอ" ดูรายการทั้งหมด ======
-    # ทุกคนในห้อง/กลุ่มสามารถดูสกอของห้องนั้นได้
-    if text == "สกอ":
-        key = _source_key(event)
-        if not _scores(key):
-            reply_line(
-                reply_token,
-                [text_message("📋 ยังไม่มีรายการเปะในห้องนี้")]
-            )
-            return
-
-        reply_line(reply_token, peh_flex_messages(event))
+    score_query = re.fullmatch(r"สกอ(?:\s+(\d{1,8}))?", text)
+    if score_query:
+        reply_line(reply_token, peh_flex_messages(event, int(score_query[1] or 1)))
         return
+
 
     # ====== PEH / "เปะ" (เฉพาะแอดมิน) ======
     # รองรับทั้ง 1 บรรทัด:
@@ -2348,6 +2514,9 @@ def handle_text(event: dict):
 
     # ====== คำสั่งเดิม ======
     if text == "บช":
+        if not (_account_digits(ACCOUNT_NUMBER) and ACCOUNT_NAME and ACCOUNT_BANK and ACCOUNT_BANK_SHORT):
+            reply_line(reply_token, [text_message("ยังตั้งค่าบัญชีรับเงินไม่ครบ กรุณาติดต่อแอดมิน")])
+            return
         source_type = str((event.get("source") or {}).get("type") or "").lower()
         if source_type == "user":
             # แชทส่วนตัว → ส่งเลขบัญชี + ปุ่มส่งสลิป
@@ -2367,80 +2536,159 @@ def handle_text(event: dict):
         return
 
 
-def _verified_slip_message(result: dict) -> dict:
-    """Only a successful response and a committed new transaction can produce a green card."""
-    if result.get("success") is not True:
+def _verified_slip_message(result: dict, job=None) -> dict:
+    data = result.get("data")
+    data = data if isinstance(data, dict) else {}
+    raw = data.get("rawSlip")
+    raw = raw if isinstance(raw, dict) else {}
+    ref = raw.get("transRef")
+    ref = ref.strip() if isinstance(ref, str) else ""
+    failed = result.get("success") is not True
+    if failed:
         code = normalize_easyslip_error(result)
         print(f"[EasySlip] mode={result.get('_mode')} http={result.get('_http_status')} result={code}")
-        return error_flex(code)
-
-    data = result.get("data")
-    if not isinstance(data, dict) or not isinstance(data.get("rawSlip"), dict):
+        if code != "duplicate_slip":
+            return error_flex(code)
+    duplicate = failed or data.get("isDuplicate") is True
+    stamp = parse_slip_datetime_th(raw.get("date"))
+    if stamp:
+        is_today, detail = validate_slip_is_today(stamp)
+        if not is_today:
+            return error_flex("slip_wrong_date", detail)
+    if not ref:
         return error_flex("incomplete_slip")
-    raw = data["rawSlip"]
-    slip_dt = parse_slip_datetime_th(raw.get("date"))
-    if slip_dt is None:
-        return error_flex("incomplete_slip")
-    is_today, date_detail = validate_slip_is_today(slip_dt)
-    if not is_today:
-        return error_flex("slip_wrong_date", date_detail)
-    if data.get("isDuplicate") is True:
-        return error_flex("duplicate_slip")
-    if data.get("isDuplicate") is not False:
-        return error_flex("incomplete_slip")
-    if "matchedAccount" not in data:
-        return error_flex("incomplete_slip")
-    if not isinstance(data["matchedAccount"], dict) or not data["matchedAccount"]:
-        return error_flex("account_not_match")
-    if not isinstance(raw.get("transRef"), str) or not raw["transRef"].strip():
-        return error_flex("incomplete_slip")
+    day = (stamp or datetime.now(THAI_TZ)).date()
     try:
-        # Build the reply first, but never send it before the INSERT commits.
+        if duplicate:
+            return _review_slip(ref, day, "duplicate_unconfirmed")
+        if stamp is None or data.get("isDuplicate") is not False:
+            return _review_slip(ref, day, "incomplete_slip")
+        reason = _recipient_error(data.get("matchedAccount")) if "matchedAccount" in data else "unconfirmed_account"
+        if reason == "unconfirmed_account":
+            return _review_slip(ref, day, reason)
+        if reason:
+            return error_flex(reason)
         message = success_flex(data)
-        if not claim_trans_ref(data):
+        if not claim_trans_ref(data, job, message):
             return error_flex("duplicate_slip")
     except (KeyError, TypeError, AttributeError, ValueError):
-        return error_flex("incomplete_slip")
+        try:
+            return _review_slip(ref, day, "incomplete_slip")
+        except sqlite3.Error:
+            return error_flex("slip_storage_error")
     except sqlite3.Error as exc:
         print("[DB] slip not recorded:", type(exc).__name__)
-        return error_flex("slip_storage_error")
+        try:
+            return _review_slip(ref, day, "slip_storage_error")
+        except sqlite3.Error:
+            return error_flex("slip_storage_error")
     return message
+
+
+def _begin_slip_job(key):
+    """Reserve an event. A redelivery can reuse the card, never rerun verification."""
+    now = int(time.time())
+    with closing(get_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM slip_jobs WHERE state='sent' AND updated<?", (now - 30*86400,))
+        db.execute("UPDATE slip_jobs SET response=NULL, state='failed' WHERE response IS NOT NULL AND updated<?",
+                   (now - 86400,))
+        row = db.execute("SELECT state,updated,response FROM slip_jobs WHERE event_id=?", (key,)).fetchone()
+        if row is None:
+            db.execute("INSERT INTO slip_jobs(event_id,day,state,updated) VALUES(?,?,'checking',?)",
+                       (key, datetime.now(THAI_TZ).date().isoformat(), now))
+            return "new", None
+        if row["state"] in ("sent", "failed"):
+            return "done", None
+        if row["state"] in ("checking", "sending") and now-row["updated"] < 120:
+            return "busy", None
+        if row["state"] == "checking":
+            # A crash may have happened after the provider accepted the request.
+            db.execute("""INSERT OR IGNORE INTO slip_review(trans_ref,day,reason)
+                          SELECT ?,day,'check_interrupted' FROM slip_jobs WHERE event_id=?""",
+                       ("งาน " + key[-24:], key))
+            message = error_flex("check_interrupted")
+        else:
+            message = json.loads(row["response"])
+        db.execute("UPDATE slip_jobs SET state='sending', response=?,updated=? WHERE event_id=?",
+                   (json.dumps(message, ensure_ascii=False), now, key))
+        return "resume", message
+
+
+def _stage_reply(db, key, message, ref=None):
+    cur = db.execute("""UPDATE slip_jobs SET state='ready', response=?, updated=?, trans_ref=?
+                        WHERE event_id=? AND state='checking'""",
+                     (json.dumps(message, ensure_ascii=False), int(time.time()), ref, key))
+    if cur.rowcount != 1:
+        raise sqlite3.IntegrityError("event no longer reserved")
+
+
+def _send_receipt(key, reply_token, message, resume=False, ref=None):
+    if not resume:
+        with closing(get_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT state FROM slip_jobs WHERE event_id=?", (key,)).fetchone()
+            if row["state"] == "checking":
+                _stage_reply(db, key, message, ref)
+            if not db.execute("""UPDATE slip_jobs SET state='sending',updated=?
+                                 WHERE event_id=? AND state='ready'""", (int(time.time()), key)).rowcount:
+                return True
+    try:
+        response = reply_line(reply_token, [message])
+        status = response.status_code
+        state = "sent" if 200 <= status < 300 else ("retry" if status >= 500 or status == 429 else "failed")
+    except requests.RequestException as exc:
+        print("[LINE] receipt delivery uncertain:", type(exc).__name__)
+        state = "retry"
+    with closing(get_db()) as db, db:
+        db.execute("""UPDATE slip_jobs SET state=?, updated=?,
+                      response=CASE WHEN ?='retry' THEN response ELSE NULL END WHERE event_id=?""",
+                   (state, int(time.time()), state, key))
+    return state != "retry"
 
 
 def handle_image(event: dict):
     source = event.get("source") or {}
     if source.get("type") != "user":
-        return
+        return True
     user_id = str(source.get("userId") or "").strip()
     reply_token = event.get("replyToken")
     message_id = str((event.get("message") or {}).get("id") or "")
     if not user_id or not message_id:
-        return
+        return True
+    key = str(event.get("webhookEventId") or "image:" + message_id)
+    mode, saved = _begin_slip_job(key)
+    if mode == "resume":
+        return _send_receipt(key, reply_token, saved, resume=True)
+    if mode != "new":
+        return mode == "done"
+    ref = None
     if not EASYSLIP_API_KEY:
-        reply_line(reply_token, [error_flex("unauthorized")])
-        return
-    if not _claim_private_image_slot(user_id):
+        message = error_flex("unauthorized")
+    elif not _claim_private_image_slot(user_id):
         delay = math.ceil(PRIVATE_IMAGE_BURST_SECONDS)
-        reply_line(reply_token, [text_message(
-            f"ยังไม่ได้ตรวจรูปนี้ กรุณารอ {delay} วินาทีแล้วส่งอีกครั้งหากเป็นคนละรายการ ไม่ต้องโอนซ้ำ"
-        )])
-        return
-    try:
-        image_bytes = download_line_image(message_id)
-    except requests.RequestException as exc:
-        print("[LINE] image download error:", type(exc).__name__)
-        reply_line(reply_token, [error_flex("image_download_error")])
-        return
-    try:
-        result = verify_with_easyslip(image_bytes)
-    except SlipInputError as exc:
-        message = error_flex(str(exc))
-    except requests.RequestException as exc:
-        print("[EasySlip] request error:", type(exc).__name__)
-        message = error_flex("easyslip_unavailable")
+        message = text_message(f"ยังไม่ได้ตรวจรูปนี้ กรุณารอ {delay} วินาทีแล้วส่งอีกครั้งหากเป็นคนละรายการ ไม่ต้องโอนซ้ำ")
     else:
-        message = _verified_slip_message(result)
-    reply_line(reply_token, [message])
+        try:
+            image_bytes = download_line_image(message_id)
+        except requests.RequestException as exc:
+            print("[LINE] image download error:", type(exc).__name__)
+            message = error_flex("image_download_error")
+        else:
+            try:
+                result = verify_with_easyslip(image_bytes)
+            except SlipInputError as exc:
+                message = error_flex(str(exc))
+            except requests.RequestException as exc:
+                print("[EasySlip] request error:", type(exc).__name__)
+                message = error_flex("easyslip_unavailable")
+            else:
+                message = _verified_slip_message(result, job=key)
+                data = result.get("data")
+                raw = data.get("rawSlip") if isinstance(data, dict) else None
+                if isinstance(raw, dict) and isinstance(raw.get("transRef"), str):
+                    ref = raw["transRef"].strip()
+    return _send_receipt(key, reply_token, message, ref=ref)
 
 
 # =========================
@@ -2457,19 +2705,43 @@ def home():
     )
 
 
+def storage_ready():
+    """Fail closed if the production database or its required schema is unavailable."""
+    if not _DB_INITIALIZED or not _storage_attached() or not os.path.isfile(SQLITE_PATH):
+        return False
+    try:
+        with closing(get_db()) as db:
+            for table, columns in (
+                ("used_slips","trans_ref,amount,amount_satang,slip_date"),
+                ("slip_review","trans_ref,day,reason"), ("slip_jobs","event_id,state,response,updated"),
+                ("peh_scores","room,item"), ("peh_history","name,result,recorded"),
+                ("peh_links","room,token"), ("peh_events","room,event_id"),
+                ("line_users","uid,display_name"), ("bot_admins","uid"),
+            ):
+                db.execute(f"SELECT {columns} FROM {table} LIMIT 0")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE slip_jobs SET updated=updated WHERE 0")
+            db.rollback()
+        return True
+    except (OSError, sqlite3.Error):
+        return False
+
+
 @app.get("/storage-status")
 def storage_status():
+    ready = storage_ready()
     return jsonify({
-        "volume_detected": HAS_RAILWAY_VOLUME,
+        "volume_detected": HAS_RAILWAY_VOLUME and _storage_attached(),
         "mount_path": VOLUME_MOUNT_PATH or None,
         "sqlite_path": SQLITE_PATH,
-        "sqlite_exists": os.path.exists(SQLITE_PATH),
-    }), 200
+        "sqlite_exists": os.path.isfile(SQLITE_PATH),
+        "ready": ready,
+    }), 200 if ready else 503
 
 
 @app.get("/health")
 def health():
-    return "OK", 200
+    return ("OK", 200) if storage_ready() else ("Storage unavailable", 503)
 
 
 @app.post("/webhook")
@@ -2483,6 +2755,14 @@ def webhook():
     payload = request.get_json(silent=True) or {}
     events = payload.get("events") or []
 
+    if not _DB_INITIALIZED or not _storage_attached() or not os.path.isfile(SQLITE_PATH):
+        return "Storage unavailable", 503
+
+    # Retrying a mixed batch could repeat unrelated commands. For image-only
+    # deliveries every result is persisted before sending and can be replayed.
+    only_images = all(e.get("type") == "message" and (e.get("message") or {}).get("type") == "image"
+                      for e in events)
+    retry = False
     for event in events:
         try:
             if event.get("type") != "message":
@@ -2493,13 +2773,14 @@ def webhook():
             if msg_type == "text":
                 handle_text(event)
             elif msg_type == "image":
-                handle_image(event)
+                if not handle_image(event):
+                    retry = True
 
         except Exception as exc:
-            # Always keep webhook endpoint alive.
-            print("[WEBHOOK] event error:", exc)
+            retry = True
+            print("[WEBHOOK] event error:", type(exc).__name__)
 
-    return "OK", 200
+    return ("Retry notification", 503) if retry and only_images else ("OK", 200)
 
 
 init_db()

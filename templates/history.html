@@ -612,13 +612,12 @@ function ring(all){
 function render(){
   groups.clear()
   const all=empty()
-  for(const item of records){
-    const [name,k]=item
-    if(!groups.has(name))groups.set(name,{name,...empty()})
-    const g=groups.get(name)
-    g.items.push(item)
-    g.total++;g[k]++;all.total++;all[k]++
+  for(const g of records){
+    groups.set(g.name,g)
+    for(const key of ['total',...keys])all[key]+=g[key]
   }
+
+
   for(const g of groups.values()) g.rate=g.total===g.pending?-1:100*g.win/(g.total-g.pending)
   $('stats').classList.toggle('large',all.total>=10000)
   $('stats').innerHTML=`<div class="metric">${ring(all)}<div><div class="label">จุดทั้งหมด</div><b>${num(all.total)}</b></div></div>`+
@@ -683,16 +682,48 @@ function show(g){
   $('name').textContent=g.name
   $('body').innerHTML=`<div class="modal-stats">${keys.map(k=>`<span class="${k}">${labels[k]}<b>${num(g[k])}</b></span>`).join('')}</div>
     <div class="pair subhead"><div>จุด <strong>${num(g.total)}</strong> รอบ · ผ่าน <strong>${rateText(g)}</strong></div>
-    <select id="filter" aria-label="เลือกผล"><option value="">ทุกผล</option>${keys.map(k=>`<option value="${k}">${labels[k]}</option>`).join('')}</select></div><div id="rounds"></div>`
-  function update(){
-    const filter=$('filter').value
-    $('rounds').innerHTML=g.items.map(([,k,date],i)=>filter&&filter!==k?'':`<div class="pair"><b>รอบที่ ${num(g.total-i)}</b><small>${stamp.format(new Date(date))}</small><span class="badge ${k}">${icon(k)}${labels[k]}</span></div>`).join('')||'<div class="empty">ไม่มีผลประเภทนี้</div>'
+    <select id="filter" aria-label="เลือกผล"><option value="">ทุกผล</option>${keys.map(k=>`<option value="${k}">${labels[k]}</option>`).join('')}</select></div>
+    <div id="rounds"></div><div class="empty" id="load-status" aria-live="polite"></div>`
+  const filter=$('filter'), rounds=$('rounds'), status=$('load-status')
+  let ticket=0,offset=0
+  function control(label,action){
+    const btn=document.createElement('button')
+    btn.textContent=label
+    btn.onclick=action
+    status.replaceChildren(btn)
   }
-  $('filter').onchange=update
-  update()
+  async function update(reset){
+    const current=++ticket
+    if(reset){offset=0;rounds.replaceChildren()}
+    status.hidden=false
+    status.textContent='กำลังโหลด…'
+    const url=new URL(location.href)
+    url.search=new URLSearchParams({latest:g.latest,offset,result:filter.value})
+    try{
+      const res=await fetch(url,{cache:'no-store'})
+      if(current!==ticket||!rounds.isConnected)return
+      if(res.status===409)return control('ข้อมูลเปลี่ยนแล้ว แตะเพื่อโหลดใหม่',()=>location.reload())
+      if(!res.ok)throw Error('load')
+      const data=await res.json()
+      if(current!==ticket||!rounds.isConnected)return
+      if(data.name!==g.name || data.total!==g.total || data.revision!==g.revision)
+        return control('ข้อมูลเปลี่ยนแล้ว แตะเพื่อโหลดใหม่',()=>location.reload())
+      rounds.insertAdjacentHTML('beforeend',data.items.map(([n,k,date])=>`<div class="pair"><b>รอบที่ ${num(n)}</b><small>${stamp.format(new Date(date))}</small><span class="badge ${k}">${icon(k)}${labels[k]}</span></div>`).join(''))
+      offset+=data.items.length
+      if(!offset)status.textContent='ไม่มีผลประเภทนี้'
+      else if(data.more)control('ดูรอบก่อนหน้า',()=>update(false))
+      else status.hidden=true
+    }catch{
+      if(current===ticket)control('โหลดไม่สำเร็จ แตะเพื่อลองใหม่',()=>update(false))
+    }
+  }
+  filter.onchange=()=>update(true)
   $('detail').showModal()
   $('detail').scrollTop=0
+  update(true)
 }
+
+
 $('q').oninput=showRows
 $('sort').onchange=showRows
 /* DEMO */
