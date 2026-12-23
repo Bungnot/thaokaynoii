@@ -1,3 +1,6 @@
+from contextlib import closing
+import secrets
+from flask import render_template, make_response, redirect, url_for
 import os
 import hmac
 import hashlib
@@ -85,7 +88,7 @@ ADMIN_UIDS = (
     else _DEFAULT_ADMIN_UIDS
 )
 
-PEH_LIST = {}   # dict[source_key] = ["ข้อความ..."]
+
 TARGET_GROUP_NAME = os.getenv(
     "TARGET_GROUP_NAME",
     "🚀บั้งไฟน้อย • เถ้าแก่น้อย •"
@@ -220,6 +223,17 @@ def init_db():
             if saved_uid:
                 ADMIN_UIDS.add(saved_uid)
 
+        cur.execute("""CREATE TABLE IF NOT EXISTS peh_scores (
+            id INTEGER PRIMARY KEY, room TEXT NOT NULL, item TEXT NOT NULL)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS peh_history (
+            id INTEGER PRIMARY KEY, room TEXT NOT NULL, name TEXT NOT NULL,
+            result TEXT NOT NULL, recorded TEXT NOT NULL)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS peh_links (
+            room TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS peh_events (
+            room TEXT, event_id TEXT, PRIMARY KEY(room,event_id))""")
+        cur.execute("CREATE INDEX IF NOT EXISTS score_room ON peh_scores(room,id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS history_room ON peh_history(room,id)")
         conn.commit()
         cur.close()
 
@@ -1279,31 +1293,95 @@ def _source_key(event: dict) -> str:
     )
 
 
-def _add_peh_item(event: dict, text: str):
-    """
-    เพิ่มรายการ PEH ลงในห้อง/กลุ่ม/แชทนั้น ๆ
-    หากชื่อซ้ำจะใส่ (2), (3), (4)... ต่อท้ายอัตโนมัติ
-    """
+def _scores(key):
+    with closing(get_db()) as db:
+        return [r[0] for r in db.execute(
+            "SELECT item FROM peh_scores WHERE room=? ORDER BY id", (key,))]
+
+
+def _claim_peh_event(db, key, event):
+    eid = event.get("webhookEventId") or (event.get("message") or {}).get("id")
+    return not eid or db.execute(
+        "INSERT OR IGNORE INTO peh_events VALUES (?,?)", (key, eid)).rowcount
+
+
+def _record_peh(event, lines):
     key = _source_key(event)
+    stamp = datetime.fromtimestamp(event["timestamp"]/1000, THAI_TZ) if event.get("timestamp") else datetime.now(THAI_TZ)
+    with closing(get_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not _claim_peh_event(db, key, event):
+            return
+        existing = {r[0] for r in db.execute("SELECT item FROM peh_scores WHERE room=?", (key,))}
+        for raw in lines:
+            candidate = raw
+            counter = 2
+            while candidate in existing:
+                candidate = f"{raw} ({counter})"
+                counter += 1
+            existing.add(candidate)
+            db.execute("INSERT INTO peh_scores(room,item) VALUES (?,?)", (key,candidate))
+            symbol, display = _peh_parse_status(raw)
+            name, _ = _peh_split_row(display, symbol)
+            result = PEH_STATUS[symbol]["key"] if symbol else "pending"
+            db.execute("""INSERT INTO peh_history(room,name,result,recorded)
+                          VALUES (?,?,?,?)""", (key,name or "ไม่ระบุชื่อ",result,stamp.isoformat()))
 
-    if key not in PEH_LIST:
-        PEH_LIST[key] = []
 
-    # ตรวจสอบชื่อซ้ำ: เปรียบเทียบแบบ case-sensitive ตรงๆ
-    existing = PEH_LIST[key]
+def _remove_score(key, number, event):
+    with closing(get_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not _claim_peh_event(db, key, event):
+            return "รายการนี้ดำเนินการแล้ว"
+        rows = db.execute("SELECT id,item FROM peh_scores WHERE room=? ORDER BY id", (key,)).fetchall()
+        if not rows:
+            return "📋 ยังไม่มีรายการเปะในห้องนี้"
+        if not 1 <= number <= len(rows):
+            return f"❌ ไม่มีรายการที่ {number}\nมีรายการทั้งหมด {len(rows)} รายการ"
+        row = rows[number-1]
+        db.execute("DELETE FROM peh_scores WHERE id=?", (row["id"],))
+        return f"🗑️ ลบรายการที่ {number} แล้ว\n“{row['item']}”"
 
-    # สร้าง set ของรายการที่มีอยู่แล้ว (ข้อความดิบ)
-    existing_set = set(existing)
 
-    # ถ้าชื่อซ้ำ ให้ใส่ (2), (3), ... ต่อท้าย
-    candidate = text
-    counter = 2
-    while candidate in existing_set:
-        candidate = f"{text} ({counter})"
-        counter += 1
+# Use one stable link across all chats. Keep the original room on each
+# record so the upgrade requires no copies or changes to the LINE scores.
+_SHARED_HISTORY_KEY = "history:all"
 
-    PEH_LIST[key].append(candidate)
-    return PEH_LIST[key]
+
+def _shared_history_token(db):
+    row = db.execute("SELECT token FROM peh_links WHERE room=?", (_SHARED_HISTORY_KEY,)).fetchone()
+    if row:
+        return row[0]
+    db.execute("INSERT OR IGNORE INTO peh_links(room,token) VALUES (?,?)",
+               (_SHARED_HISTORY_KEY, secrets.token_urlsafe(32)))
+    return db.execute("SELECT token FROM peh_links WHERE room=?", (_SHARED_HISTORY_KEY,)).fetchone()[0]
+
+
+def _history_link():
+    with closing(get_db()) as db, db:
+        token = _shared_history_token(db)
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN")
+    base = os.getenv("PUBLIC_BASE_URL") or (f"https://{domain}" if domain else request.url_root)
+    return base.rstrip("/") + url_for("history_page", token=token)
+
+
+@app.get("/history/<token>")
+def history_page(token):
+    with closing(get_db()) as db, db:
+        link = db.execute("SELECT room FROM peh_links WHERE token=?", (token,)).fetchone()
+        if not link:
+            abort(404)
+        if link[0] != _SHARED_HISTORY_KEY:
+            # Old bookmarks lead to the same shared page as new LINE replies.
+            response = redirect(url_for("history_page", token=_shared_history_token(db)))
+        else:
+            records = [list(row) for row in db.execute(
+                "SELECT name,result,recorded FROM peh_history ORDER BY id DESC")]
+            response = make_response(render_template("history.html", records=records))
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
 
 
 # ====== สถานะของรายการ "เปะ" ======
@@ -1718,7 +1796,7 @@ def peh_flex_messages(event: dict) -> list:
     - ถ้าเกิน 120 รายการ จะตัดเป็น Flex carousel ชุดถัดไปอัตโนมัติ
     """
     key = _source_key(event)
-    items = PEH_LIST.get(key, [])
+    items = _scores(key)
     total = len(items)
 
     stats, parsed_items = _peh_build_stats(items)
@@ -2046,11 +2124,33 @@ def handle_text(event: dict):
         return
 
 
+    if text in ("ประวัติ", "ประวัติเปะ", "เช็คประวัติเปะ"):
+        reply_line(reply_token, [text_message("ดูประวัติเปะรวมทุกกลุ่ม\n" + _history_link() +
+            "\nผู้ที่มีลิงก์สามารถดูประวัติได้")])
+        return
+
+    if text in ("ล้างประวัติเปะ", "ล้างรายการ"):
+        if not is_admin:
+            reply_line(reply_token, [text_message("⛔ เฉพาะแอดมินเท่านั้น")])
+            return
+        key = _source_key(event)
+        with closing(get_db()) as db, db:
+            if not _claim_peh_event(db, key, event):
+                return
+            if text == "ล้างประวัติเปะ":
+                db.execute("DELETE FROM peh_history")
+                message = "ล้างประวัติเปะบนเว็บรวมทุกกลุ่มแล้ว สกอใน LINE ทุกห้องยังอยู่ครบ"
+            else:
+                db.execute("DELETE FROM peh_scores WHERE room=?", (key,))
+                message = "ล้างสกอใน LINE เฉพาะห้องนี้แล้ว ประวัติบนเว็บยังอยู่ครบ"
+        reply_line(reply_token, [text_message(message)])
+        return
+
     # ====== คำสั่ง "สกอ" ดูรายการทั้งหมด ======
     # ทุกคนในห้อง/กลุ่มสามารถดูสกอของห้องนั้นได้
     if text == "สกอ":
         key = _source_key(event)
-        if not PEH_LIST.get(key):
+        if not _scores(key):
             reply_line(
                 reply_token,
                 [text_message("📋 ยังไม่มีรายการเปะในห้องนี้")]
@@ -2069,16 +2169,16 @@ def handle_text(event: dict):
     #   เปะ รายการที่สอง
     if is_admin and "เปะ" in text:
         lines = text.split("\n")
-        added = False
+        added = []
 
         for line in lines:
             m = re.match(r"^เปะ\s+(.+)$", line.strip())
             if m:
                 item_text = m.group(1).strip()
-                _add_peh_item(event, item_text)
-                added = True
+                added.append(item_text)
 
         if added:
+            _record_peh(event, added)
             reply_line(reply_token, peh_flex_messages(event))
             return
 
@@ -2092,47 +2192,8 @@ def handle_text(event: dict):
             )
             return
 
-        key = _source_key(event)
-        items = PEH_LIST.get(key, [])
-        del_no = int(m_delete.group(1))
-
-        if not items:
-            reply_line(
-                reply_token,
-                [text_message("📋 ยังไม่มีรายการเปะในห้องนี้")]
-            )
-            return
-
-        if del_no < 1 or del_no > len(items):
-            reply_line(
-                reply_token,
-                [text_message(
-                    f"❌ ไม่มีรายการที่ {del_no}\n"
-                    f"มีรายการทั้งหมด {len(items)} รายการ"
-                )]
-            )
-            return
-
-        removed = items.pop(del_no - 1)
-        PEH_LIST[key] = items
-
-        if not items:
-            reply_line(
-                reply_token,
-                [text_message(f'🗑️ ลบรายการที่ {del_no} แล้ว\n\u201c{removed}\u201d\n\n(ไม่มีรายการเหลือแล้ว)')]
-            )
-        else:
-            reply_line(
-                reply_token,
-                [text_message(f'🗑️ ลบรายการที่ {del_no} แล้ว\n\u201c{removed}\u201d')]
-            )
-        return
-
-    # ====== ล้างรายการ PEH (เฉพาะแอดมิน) ======
-    if text == "ล้างรายการ" and is_admin:
-        key = _source_key(event)
-        PEH_LIST[key] = []
-        reply_line(reply_token, [text_message("ล้างรายการเรียบร้อย")])
+        message = _remove_score(_source_key(event), int(m_delete.group(1)), event)
+        reply_line(reply_token, [text_message(message)])
         return
 
     # ====== คำสั่งเดิม ======
