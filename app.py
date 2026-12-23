@@ -1365,6 +1365,53 @@ def _history_link():
     return base.rstrip("/") + url_for("history_page", token=token)
 
 
+def score_history_flex() -> dict:
+    """Open the existing shared history for all groups from a single LINE button."""
+    return {
+        "type": "flex",
+        "altText": "เถ้าแก่น้อย • กดดูประวัติสกอบั้งไฟรวมทุกกลุ่ม",
+        "contents": {
+            "type": "bubble",
+            "size": "mega",
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": "#111B2D",
+                "paddingAll": "20px",
+                "contents": [
+                    {
+                        "type": "box", "layout": "horizontal", "spacing": "sm",
+                        "contents": [
+                            {
+                                "type": "text", "text": "✦  เถ้าแก่น้อย",
+                                "color": "#FFCB65", "weight": "bold", "size": "sm", "flex": 3,
+                            },
+                            {
+                                "type": "text", "text": "รวมทุกกลุ่ม",
+                                "color": "#BBC8DC", "align": "end", "size": "sm", "flex": 2,
+                            },
+                        ],
+                    },
+                    {"type": "separator", "color": "#304058", "margin": "md"},
+                    {
+                        "type": "text", "text": "สกอบั้งไฟย้อนหลัง", "margin": "lg",
+                        "size": "xl", "color": "#F7F9FF", "weight": "bold", "wrap": True,
+                    },
+                    {
+                        "type": "text", "text": "ค้นหาชื่อค่าย ดูผลแต่ละรอบและอัตราผ่าน",
+                        "size": "sm", "color": "#BBC8DC", "margin": "sm", "wrap": True,
+                    },
+                    {
+                        "type": "button", "style": "secondary", "color": "#FFCB65",
+                        "height": "md", "margin": "lg",
+                        "action": {"type": "uri", "label": "ดูประวัติสกอ", "uri": _history_link()},
+                    },
+                ],
+            },
+        },
+    }
+
+
 @app.get("/history/<token>")
 def history_page(token):
     with closing(get_db()) as db, db:
@@ -2124,9 +2171,8 @@ def handle_text(event: dict):
         return
 
 
-    if text in ("ประวัติ", "ประวัติเปะ", "เช็คประวัติเปะ"):
-        reply_line(reply_token, [text_message("ดูประวัติเปะรวมทุกกลุ่ม\n" + _history_link() +
-            "\nผู้ที่มีลิงก์สามารถดูประวัติได้")])
+    if text in ("เช็คสกอ", "ประวัติสกอ"):
+        reply_line(reply_token, [score_history_flex()])
         return
 
     if text in ("ล้างประวัติเปะ", "ล้างรายการ"):
