@@ -1387,7 +1387,7 @@ def score_history_flex() -> dict:
                                 "color": "#FFCB65", "weight": "bold", "size": "sm", "flex": 3,
                             },
                             {
-                                "type": "text", "text": "รวมทุกกลุ่ม",
+                                "type": "text", "text": "รวมทุกค่ายที่จุด",
                                 "color": "#BBC8DC", "align": "end", "size": "sm", "flex": 2,
                             },
                         ],
@@ -1398,7 +1398,7 @@ def score_history_flex() -> dict:
                         "size": "xl", "color": "#F7F9FF", "weight": "bold", "wrap": True,
                     },
                     {
-                        "type": "text", "text": "ค้นหาชื่อค่าย ดูผลแต่ละรอบและอัตราผ่าน",
+                        "type": "text", "text": "ค้นหาชื่อค่าย ที่เคยจุดไปแล้ว",
                         "size": "sm", "color": "#BBC8DC", "margin": "sm", "wrap": True,
                     },
                     {
