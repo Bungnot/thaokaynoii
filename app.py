@@ -10,6 +10,12 @@ import csv
 import threading
 import time
 import sqlite3
+import math
+from decimal import Decimal, InvalidOperation
+from io import BytesIO
+
+from PIL import Image, ImageOps
+import zxingcpp
 from datetime import datetime, timezone, timedelta
 
 import requests
@@ -40,14 +46,11 @@ ACCOUNT_BANK = os.getenv("TARGET_ACCOUNT_BANK", "กรุงเทพ").strip()
 ACCOUNT_BANK_SHORT = os.getenv("TARGET_ACCOUNT_BANK_SHORT", "BBL").strip()
 ACCOUNT_NAME = os.getenv("TARGET_ACCOUNT_NAME", "ธนะวัฒน์ ครองยุติ").strip()
 
-# EasySlip V2 Account Matching
-VERIFY_MATCH_ACCOUNT = os.getenv("VERIFY_MATCH_ACCOUNT", "true").lower() == "true"
-
 # Maximum image size supported by EasySlip V2 = 4 MB
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 
 # กันลูกค้าส่งหลายรูปติดกันในแชท 1-1 แล้วกินโควต้า EasySlip หลายครั้ง
-# จะตรวจเฉพาะรูปแรกในช่วงเวลานี้ รูปถัดไปจะเงียบและไม่เรียก EasySlip
+# จะตรวจเฉพาะรูปแรกในช่วงเวลานี้ รูปถัดไปจะแจ้งให้ส่งใหม่และไม่เรียก EasySlip
 try:
     PRIVATE_IMAGE_BURST_SECONDS = max(1.0, float(os.getenv("PRIVATE_IMAGE_BURST_SECONDS", "10")))
 except (TypeError, ValueError):
@@ -115,7 +118,7 @@ _PRIVATE_IMAGE_LAST_ACCEPTED = {}  # dict[user_id] = monotonic timestamp
 def _claim_private_image_slot(user_id: str) -> bool:
     """
     True  = รูปแรกของชุด ส่งเข้าตรวจได้
-    False = รูปถัดไปที่ส่งติดกัน ให้เงียบและไม่เรียก EasySlip
+    False = รูปถัดไปที่ส่งติดกัน ให้แจ้งว่ายังไม่ได้ตรวจและไม่เรียก EasySlip
     """
     uid = str(user_id or "").strip()
     if not uid:
@@ -232,6 +235,7 @@ def init_db():
             room TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL)""")
         cur.execute("""CREATE TABLE IF NOT EXISTS peh_events (
             room TEXT, event_id TEXT, PRIMARY KEY(room,event_id))""")
+        cur.execute("CREATE INDEX IF NOT EXISTS slip_date_idx ON used_slips(slip_date)")
         cur.execute("CREATE INDEX IF NOT EXISTS score_room ON peh_scores(room,id)")
         cur.execute("CREATE INDEX IF NOT EXISTS history_room ON peh_history(room,id)")
         conn.commit()
@@ -451,79 +455,113 @@ def list_admins_persistent():
             conn.close()
 
 
+def _amount_satang(value) -> int:
+    """Single conversion for verified amounts, existing SQLite REALs and totals."""
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError("invalid amount") from None
+    if not amount.is_finite() or not 0 < amount < 10**13:
+        raise ValueError("invalid amount")
+    cents = int(amount * 100)
+    if amount != Decimal(cents).scaleb(-2):
+        raise ValueError("invalid satang")
+    return cents
+
+
+def _verified_amount(data: dict) -> int:
+    raw = data["rawSlip"]
+    amount = _amount_satang(raw["amount"]["amount"])
+    if data.get("amountInSlip") is not None and _amount_satang(data["amountInSlip"]) != amount:
+        raise ValueError("inconsistent amount")
+    return amount
+
+
 def claim_trans_ref(data: dict) -> bool:
-    """
-    กันสลิปซ้ำอีกชั้นด้วย SQLite
-    True  = transRef ใหม่
-    False = transRef เคยใช้แล้ว
-    """
-    raw = data.get("rawSlip") or {}
-    trans_ref = str(raw.get("transRef") or "").strip()
-
+    """Commit before showing success. Concurrent deliveries share the UNIQUE constraint."""
+    raw = data["rawSlip"]
+    trans_ref = raw["transRef"].strip()
     if not trans_ref:
-        return True
-
-    amount = safe_float(((raw.get("amount") or {}).get("amount")))
-    sender = raw.get("sender") or {}
-    receiver = raw.get("receiver") or {}
-
-    sender_name = get_party_name(sender)
-    receiver_name = get_party_name(receiver)
-    sender_bank = ((sender.get("bank") or {}).get("short") or "").strip()
-    receiver_bank = ((receiver.get("bank") or {}).get("short") or "").strip()
-    slip_date = str(raw.get("date") or "")
-
-    conn = None
-    try:
-        with _DB_LOCK:
-            conn = get_db()
-            cur = conn.cursor()
-
-            cur.execute(
-                """
-                INSERT OR IGNORE INTO used_slips
-                    (
-                        trans_ref, amount, sender_name, sender_bank,
-                        receiver_name, receiver_bank, slip_date
-                    )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    trans_ref,
-                    amount,
-                    sender_name,
-                    sender_bank,
-                    receiver_name,
-                    receiver_bank,
-                    slip_date,
-                ),
-            )
-
-            inserted = cur.rowcount == 1
-            conn.commit()
-            cur.close()
-            return inserted
-
-    except Exception as exc:
-        print("[DB] claim_trans_ref error:", exc)
-        if conn:
-            conn.rollback()
-
-        # EasySlip V2 ยังมี checkDuplicate=true อยู่ จึงไม่ทำให้ bot ล่ม
-        return True
-    finally:
-        if conn:
-            conn.close()
+        raise ValueError("missing reference")
+    amount = _verified_amount(data)
+    sender, receiver = raw.get("sender") or {}, raw.get("receiver") or {}
+    with closing(get_db()) as db, db:
+        cur = db.execute("""
+            INSERT INTO used_slips
+                (trans_ref, amount, sender_name, sender_bank,
+                 receiver_name, receiver_bank, slip_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trans_ref) DO NOTHING
+        """, (trans_ref, amount / 100, get_party_name(sender),
+              (sender.get("bank") or {}).get("short") or "",
+              get_party_name(receiver), (receiver.get("bank") or {}).get("short") or "",
+              str(raw["date"]).strip()))
+        return cur.rowcount == 1
 
 
-# =========================
-# Helpers
-# =========================
-def safe_float(value, default=0.0):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+def deposit_summary(day):
+    """Filter by the transfer's Thai calendar date, including legacy ISO timestamps."""
+    # The date printed before a UTC offset can be a day earlier or later.
+    start = (day - timedelta(days=1)).isoformat()
+    end = (day + timedelta(days=2)).isoformat()
+    total = count = 0
+    with closing(get_db()) as db:
+        for row in db.execute("""
+                SELECT slip_date, amount FROM used_slips
+                WHERE slip_date >= ? AND slip_date < ? AND trim(trans_ref) <> ''
+            """, (start, end)):
+            stamp = parse_slip_datetime_th(row["slip_date"])
+            if stamp is not None and stamp.date() == day:
+                total += _amount_satang(row["amount"])
+                count += 1
+    return count, total
+
+
+def deposit_flex() -> dict:
+    now = datetime.now(THAI_TZ)
+    count, total = deposit_summary(now.date())
+    baht = f"{total // 100:,}.{total % 100:02d}"
+    date_text = f"{now.day:02d}/{now.month:02d}/{now.year + 543}"
+    return {
+        "type": "flex", "altText": f"ยอดฝากวันนี้ {baht} บาท • {count:,} รายการ",
+        "contents": {
+            "type": "bubble", "size": "mega",
+            "body": {
+                "type": "box", "layout": "vertical", "paddingAll": "20px",
+                "backgroundColor": "#111B2D",
+                "contents": [
+                    {
+                        "type": "box", "layout": "horizontal", "spacing": "sm",
+                        "contents": [
+                            {"type": "text", "text": "✦  เถ้าแก่น้อย", "color": "#FFCB65",
+                             "weight": "bold", "size": "sm", "wrap": True},
+                            {"type": "text", "text": date_text, "color": "#BBC8DC",
+                             "size": "sm", "align": "end", "wrap": True},
+                        ],
+                    },
+                    {"type": "separator", "color": "#304058", "margin": "lg"},
+                    {"type": "text", "text": "ยอดฝากวันนี้", "color": "#F7F9FF",
+                     "weight": "bold", "size": "lg", "margin": "lg"},
+                    {"type": "text", "text": f"฿{baht}", "size": "xxl",
+                     "color": "#FFCB65", "weight": "bold", "margin": "sm", "wrap": True},
+                    {
+                        "type": "box", "layout": "horizontal", "margin": "lg",
+                        "contents": [
+                            {"type": "text", "text": "สลิปที่ผ่าน", "color": "#BBC8DC",
+                             "size": "sm", "wrap": True},
+                            {"type": "text", "text": f"{count:,} รายการ", "align": "end",
+                             "color": "#44E5AD", "size": "sm", "weight": "bold", "wrap": True},
+                        ],
+                    },
+                    {"type": "separator", "color": "#304058", "margin": "lg"},
+                    {"type": "text", "text": f"00:00 – {now:%H:%M} น. ตามเวลาไทย",
+                     "size": "sm", "color": "#BBC8DC", "margin": "md", "wrap": True},
+                    {"type": "text", "text": "รวมเฉพาะสลิปที่บอทตรวจผ่านและบันทึกแล้ว",
+                     "size": "xs", "color": "#BBC8DC", "margin": "sm", "wrap": True},
+                ],
+            },
+        },
+    }
 
 
 def get_party_name(party: dict) -> str:
@@ -626,75 +664,111 @@ def download_line_image(message_id: str) -> bytes:
     return resp.content
 
 
-def verify_with_easyslip(image_bytes: bytes) -> dict:
-    """
-    EasySlip API V2:
-      POST https://api.easyslip.com/v2/verify/bank
-      multipart/form-data:
-        image
-        matchAccount=true
-        checkDuplicate=true
-    """
-    headers = {
-        "Authorization": f"Bearer {EASYSLIP_API_KEY}",
-    }
+class SlipInputError(ValueError):
+    """Cannot choose one valid input for verification."""
 
-    files = {
-        "image": ("slip.jpg", image_bytes, "image/jpeg"),
-    }
 
-    form = {
-        "checkDuplicate": "true",
-        "matchAccount": "true" if VERIFY_MATCH_ACCOUNT else "false",
-        "remark": "LINE BOT เถ้าแก่น้อย",
-    }
+def _read_slip_qr(image) -> str | None:
+    """Decode locally. A QR is only an input to the bank API, never proof of payment."""
+    def scan(frame, **kwargs):
+        hits = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode, **kwargs)
+        values = {hit.text.strip() for hit in hits if hit.valid}
+        if len(values) > 1:
+            raise SlipInputError("multiple_qr")
+        if values:
+            value = values.pop()
+            # Do not send unrelated QR content (links, contacts, etc.) as a bank payload.
+            if re.fullmatch(r"00[a-zA-Z0-9]{10,126}", value):
+                return value
+        return None
 
-    resp = requests.post(
-        EASYSLIP_VERIFY_URL,
-        headers=headers,
-        files=files,
-        data=form,
-        timeout=30,
-    )
+    gray = image.convert("L")
+    value = scan(gray)
+    if value:
+        return value
+    # Try again on the device, including small QR symbols and low-contrast backgrounds.
+    if max(gray.size) <= 1500:
+        gray = gray.resize((gray.width * 2, gray.height * 2), Image.Resampling.BICUBIC)
+    gray = ImageOps.expand(ImageOps.autocontrast(gray), border=16, fill=255)
+    return scan(gray, try_downscale=False, binarizer=zxingcpp.Binarizer.GlobalHistogram)
 
+
+def _slip_input(image_bytes: bytes):
+    """Return a single API input. No files, QR values or personal names are logged."""
+    mime_types = {"JPEG": "image/jpeg", "PNG": "image/png", "GIF": "image/gif", "WEBP": "image/webp"}
     try:
-        payload = resp.json()
-    except ValueError:
-        payload = {
-            "success": False,
-            "error": {
-                "code": "EASYSLIP_INVALID_RESPONSE",
-                "message": resp.text[:500] or "EasySlip response is not JSON",
-            },
-        }
+        with Image.open(BytesIO(image_bytes)) as image:
+            if image.width * image.height > 16_000_000:
+                raise SlipInputError("image_size_too_large")
+            if getattr(image, "is_animated", False):
+                raise SlipInputError("invalid_image")
+            try:
+                payload = _read_slip_qr(image)
+            except RuntimeError:
+                print("[EasySlip] local QR decoder unavailable, using image")
+                payload = None
+            if payload:
+                return payload, None
+            if image.format in mime_types and len(image_bytes) <= MAX_IMAGE_BYTES:
+                return None, ("slip." + image.format.lower(), image_bytes, mime_types[image.format])
+            # For a large image or another readable format, fit the upload limit.
+            image.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+            out = BytesIO()
+            image.convert("RGB").save(out, format="JPEG", quality=92)
+            if out.tell() > MAX_IMAGE_BYTES:
+                raise SlipInputError("image_size_too_large")
+            return None, ("slip.jpg", out.getvalue(), "image/jpeg")
+    except SlipInputError:
+        raise
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise SlipInputError("invalid_image") from exc
 
-    payload["_http_status"] = resp.status_code
-    return payload
+
+def verify_with_easyslip(image_bytes: bytes) -> dict:
+    payload, upload = _slip_input(image_bytes)
+    # One verification per submission. Both modes must check the recipient and duplicates.
+    options = {"matchAccount": True, "checkDuplicate": True, "remark": "LINE BOT เถ้าแก่น้อย"}
+    if payload:
+        mode = "payload"
+        params = {"json": {**options, "payload": payload}}
+    else:
+        mode = "image"
+        params = {"files": {"image": upload}, "data": {
+            "matchAccount": "true", "checkDuplicate": "true", "remark": options["remark"],
+        }}
+    resp = requests.post(
+        EASYSLIP_VERIFY_URL, headers={"Authorization": f"Bearer {EASYSLIP_API_KEY}"},
+        timeout=(5, 22), **params,
+    )
+    try:
+        result = resp.json()
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        result = {"success": False, "error": {"code": "easyslip_invalid_response"}}
+    if not 200 <= resp.status_code < 300:
+        result["success"] = False
+    result["_http_status"] = resp.status_code
+    result["_mode"] = mode
+    return result
 
 
 def normalize_easyslip_error(payload: dict):
-    """
-    EasySlip documentation shows both:
-      {"success": false, "error": {"code": "...", "message": "..."}}
-    and some reference examples:
-      {"status": 400, "message": "duplicate_slip", "data": {...}}
-    This function supports both.
-    """
-    error = payload.get("error") or {}
-
-    code = str(
-        error.get("code")
-        or payload.get("message")
-        or "UNKNOWN_ERROR"
-    ).strip()
-
-    message = str(
-        error.get("message")
-        or payload.get("message")
-        or "เกิดข้อผิดพลาดในการตรวจสอบสลิป"
-    ).strip()
-
-    return code.lower(), message
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        error = {}
+    message = str(error.get("message") or payload.get("message") or "")
+    code = str(error.get("code") or payload.get("code") or message).strip().lower()
+    if payload.get("_http_status") in (401, 403):
+        return "unauthorized" if payload["_http_status"] == 401 else "forbidden"
+    if payload.get("_http_status", 0) >= 500 or (payload.get("_http_status") == 429 and code != "quota_exceeded"):
+        return "easyslip_unavailable"
+    if code == "slip_not_found" and payload.get("_mode") != "payload" and "qr" in message.lower():
+        return "qrcode_not_found"
+    aliases = {"qr_code_not_found": "qrcode_not_found", "invalid_payload": "slip_not_found",
+               "slip_duplicate": "duplicate_slip"}
+    code = aliases.get(code, code)
+    return code if code in ERROR_TEXTS else "easyslip_invalid_response"
 
 
 def parse_slip_datetime_th(value: str):
@@ -712,27 +786,18 @@ def parse_slip_datetime_th(value: str):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=THAI_TZ)
 
-    return dt.astimezone(THAI_TZ)
+    try:
+        return dt.astimezone(THAI_TZ)
+    except (ValueError, OverflowError):
+        return None
 
 
-def validate_slip_is_today(data: dict):
+def validate_slip_is_today(slip_dt: datetime):
     """
     ตรวจว่าสลิปเป็น “วันนี้” ตามเวลาไทยหรือไม่
     return: (is_valid, detail_message)
     """
-    raw_slip = (data or {}).get("rawSlip") or {}
-    slip_date_raw = str(raw_slip.get("date") or "").strip()
-    slip_dt = parse_slip_datetime_th(slip_date_raw)
-
     today_th = datetime.now(THAI_TZ).date()
-
-    if slip_dt is None:
-        return (
-            False,
-            "ไม่สามารถอ่านวันที่จากสลิปได้\n"
-            "ระบบรับเฉพาะสลิปที่โอนภายในวันนี้เท่านั้น",
-        )
-
     if slip_dt.date() != today_th:
         return (
             False,
@@ -787,7 +852,7 @@ def flex_row(label: str, value: str, value_color="#123F5A"):
 
 def success_flex(data: dict) -> dict:
     raw = data.get("rawSlip") or {}
-    amount = safe_float(((raw.get("amount") or {}).get("amount")))
+    amount = Decimal(_verified_amount(data)).scaleb(-2)
     sender = raw.get("sender") or {}
     receiver = raw.get("receiver") or {}
 
@@ -924,15 +989,39 @@ ERROR_TEXTS = {
     ),
     "duplicate_slip": (
         "สลิปนี้ถูกใช้แล้ว",
-        "ไม่สามารถใช้สลิปซ้ำได้ กรุณาใช้สลิปใหม่เท่านั้น",
+        "รายการนี้เคยถูกตรวจแล้ว ระบบจะไม่นับยอดซ้ำ หากยังไม่ได้รับยอดกรุณาแจ้งแอดมิน ไม่ต้องโอนซ้ำ",
     ),
     "slip_not_found": (
-        "ไม่พบข้อมูลสลิป",
-        "กรุณาส่งรูปสลิปที่มี QR Code ชัดเจน",
+        "ยังยืนยันรายการไม่ได้",
+        "EasySlip ยังไม่พบรายการนี้ หากเพิ่งโอนให้รอสักครู่แล้วส่งสลิปต้นฉบับอีกครั้ง หากเงินถูกหักแล้วไม่ต้องโอนซ้ำ",
     ),
     "qrcode_not_found": (
-        "ไม่พบ QR Code",
-        "กรุณาส่งรูปสลิปเต็มใบและให้ QR Code มองเห็นชัดเจน",
+        "อ่าน QR บนสลิปไม่ได้",
+        "กรุณาส่งไฟล์สลิปต้นฉบับจากแอปธนาคารแบบเต็มใบ ให้เห็น QR ชัดเจน ไม่ต้องโอนซ้ำ",
+    ),
+    "multiple_qr": (
+        "พบหลาย QR ในรูปเดียว",
+        "กรุณาส่งสลิปจากแอปธนาคารครั้งละหนึ่งใบ ไม่ต้องโอนซ้ำ",
+    ),
+    "image_download_error": (
+        "ดาวน์โหลดรูปไม่ได้",
+        "กรุณารอสักครู่แล้วส่งไฟล์สลิปอีกครั้ง ไม่ต้องโอนซ้ำ",
+    ),
+    "incomplete_slip": (
+        "ข้อมูลยืนยันไม่ครบ",
+        "ยังไม่ได้บันทึกยอด กรุณาให้แอดมินตรวจสอบรายการก่อน ไม่ต้องโอนซ้ำ",
+    ),
+    "slip_storage_error": (
+        "บันทึกยอดไม่สำเร็จ",
+        "กรุณาแจ้งแอดมินเพื่อตรวจสอบรายการ ไม่ต้องโอนซ้ำ",
+    ),
+    "easyslip_unavailable": (
+        "ระบบตรวจสลิปไม่พร้อม",
+        "ยังยืนยันรายการไม่ได้ กรุณารอสักครู่แล้วลองใหม่ หากเงินถูกหักแล้วไม่ต้องโอนซ้ำ",
+    ),
+    "easyslip_invalid_response": (
+        "ยังตรวจสอบสลิปไม่ได้",
+        "ระบบได้รับข้อมูลตอบกลับไม่ครบ กรุณาแจ้งแอดมิน ไม่ต้องโอนซ้ำ",
     ),
     "invalid_image": (
         "รูปภาพไม่ถูกต้อง",
@@ -952,11 +1041,11 @@ ERROR_TEXTS = {
     ),
     "slip_pending": (
         "สลิปกำลังรอตรวจสอบ",
-        "หากเป็นธนาคารกรุงเทพ กรุณารอสักครู่ 1-2 นาทีแล้วลองใหม่",
+        "ธนาคารยังไม่ยืนยันรายการ กรุณารอประมาณ 5 นาทีแล้วส่งสลิปเดิมอีกครั้ง ไม่ต้องโอนซ้ำ",
     ),
     "account_not_match": (
         "บัญชีผู้รับไม่ตรง",
-        "สลิปนี้ไม่ได้โอนเข้าบัญชีที่กำหนด",
+        "ระบบจับคู่บัญชีผู้รับกับบัญชีที่ลงทะเบียนไว้ไม่ได้ กรุณาให้แอดมินตรวจสอบก่อน ไม่ต้องโอนซ้ำ",
     ),
     "amount_not_match": (
         "จำนวนเงินไม่ตรง",
@@ -992,7 +1081,8 @@ def error_flex(code: str, detail: str = "") -> dict:
     if normalized == "duplicate_slip":
         badge = "!"
         header = "#E53935"
-    elif normalized == "slip_wrong_date":
+    elif normalized in {"slip_wrong_date", "slip_pending", "slip_not_found", "qrcode_not_found",
+                        "incomplete_slip", "easyslip_unavailable", "easyslip_invalid_response"}:
         badge = "!"
         header = "#F59E0B"
     else:
@@ -1952,6 +2042,20 @@ def handle_text(event: dict):
     is_admin = is_admin_uid(user_id)
 
 
+    if text == "ยอดฝาก":
+        if not is_admin:
+            message = text_message("คำสั่งยอดฝากใช้ได้เฉพาะแอดมิน")
+        elif source.get("type") != "user" or source.get("groupId") or source.get("roomId"):
+            message = text_message("กรุณาพิมพ์ ยอดฝาก ในแชทส่วนตัวกับบอทเพื่อดูยอด")
+        else:
+            try:
+                message = deposit_flex()
+            except (sqlite3.Error, ValueError) as exc:
+                print("[DB] deposit summary unavailable:", type(exc).__name__)
+                message = text_message("ยังสรุปยอดฝากไม่ได้ กรุณาตรวจสอบฐานข้อมูลและข้อมูลสลิป")
+        reply_line(reply_token, [message])
+        return
+
     # ====== UID / ค้น UID ======
 
     # เก็บ UID + ชื่อของทุกคนที่พิมพ์ข้อความเข้ามาหาบอท
@@ -2263,121 +2367,80 @@ def handle_text(event: dict):
         return
 
 
+def _verified_slip_message(result: dict) -> dict:
+    """Only a successful response and a committed new transaction can produce a green card."""
+    if result.get("success") is not True:
+        code = normalize_easyslip_error(result)
+        print(f"[EasySlip] mode={result.get('_mode')} http={result.get('_http_status')} result={code}")
+        return error_flex(code)
+
+    data = result.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("rawSlip"), dict):
+        return error_flex("incomplete_slip")
+    raw = data["rawSlip"]
+    slip_dt = parse_slip_datetime_th(raw.get("date"))
+    if slip_dt is None:
+        return error_flex("incomplete_slip")
+    is_today, date_detail = validate_slip_is_today(slip_dt)
+    if not is_today:
+        return error_flex("slip_wrong_date", date_detail)
+    if data.get("isDuplicate") is True:
+        return error_flex("duplicate_slip")
+    if data.get("isDuplicate") is not False:
+        return error_flex("incomplete_slip")
+    if "matchedAccount" not in data:
+        return error_flex("incomplete_slip")
+    if not isinstance(data["matchedAccount"], dict) or not data["matchedAccount"]:
+        return error_flex("account_not_match")
+    if not isinstance(raw.get("transRef"), str) or not raw["transRef"].strip():
+        return error_flex("incomplete_slip")
+    try:
+        # Build the reply first, but never send it before the INSERT commits.
+        message = success_flex(data)
+        if not claim_trans_ref(data):
+            return error_flex("duplicate_slip")
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return error_flex("incomplete_slip")
+    except sqlite3.Error as exc:
+        print("[DB] slip not recorded:", type(exc).__name__)
+        return error_flex("slip_storage_error")
+    return message
+
+
 def handle_image(event: dict):
-    # ====== ตรวจสลิปเฉพาะแชท 1-1 เท่านั้น ======
-    # ถ้าลูกค้าส่งรูปใน group / room ให้บอทเงียบ ไม่ตอบ ไม่เรียก EasySlip
     source = event.get("source") or {}
-    source_type = str(source.get("type") or "").lower()
-
-    if source_type != "user":
-        print(f"[SLIP] ignore image from source_type={source_type}")
+    if source.get("type") != "user":
         return
-
     user_id = str(source.get("userId") or "").strip()
-
-    # ถ้าลูกค้าส่งหลายภาพติดกันในแชท 1-1:
-    # ตรวจเฉพาะภาพแรก ภาพถัดไปเงียบ และไม่ดาวน์โหลด/ไม่เรียก EasySlip
-    if not _claim_private_image_slot(user_id):
-        print(
-            f"[SLIP] ignore burst image user={user_id[:10]}... "
-            f"window={PRIVATE_IMAGE_BURST_SECONDS:g}s"
-        )
-        return
-
     reply_token = event.get("replyToken")
-    message = event.get("message") or {}
-    message_id = str(message.get("id") or "")
-
-    if not EASYSLIP_API_KEY:
-        reply_line(
-            reply_token,
-            [error_flex("unauthorized", "ยังไม่ได้ตั้งค่า EASYSLIP_API_KEY")],
-        )
+    message_id = str((event.get("message") or {}).get("id") or "")
+    if not user_id or not message_id:
         return
-
+    if not EASYSLIP_API_KEY:
+        reply_line(reply_token, [error_flex("unauthorized")])
+        return
+    if not _claim_private_image_slot(user_id):
+        delay = math.ceil(PRIVATE_IMAGE_BURST_SECONDS)
+        reply_line(reply_token, [text_message(
+            f"ยังไม่ได้ตรวจรูปนี้ กรุณารอ {delay} วินาทีแล้วส่งอีกครั้งหากเป็นคนละรายการ ไม่ต้องโอนซ้ำ"
+        )])
+        return
     try:
         image_bytes = download_line_image(message_id)
-    except Exception as exc:
-        print("[LINE] image download error:", exc)
-        reply_line(
-            reply_token,
-            [error_flex("image_download_error", "ดาวน์โหลดรูปจาก LINE ไม่สำเร็จ")],
-        )
+    except requests.RequestException as exc:
+        print("[LINE] image download error:", type(exc).__name__)
+        reply_line(reply_token, [error_flex("image_download_error")])
         return
-
-    if len(image_bytes) > MAX_IMAGE_BYTES:
-        reply_line(reply_token, [error_flex("image_size_too_large")])
-        return
-
     try:
         result = verify_with_easyslip(image_bytes)
+    except SlipInputError as exc:
+        message = error_flex(str(exc))
     except requests.RequestException as exc:
-        print("[EasySlip] request error:", exc)
-        reply_line(
-            reply_token,
-            [error_flex("easyslip_unavailable", "เชื่อมต่อ EasySlip ไม่สำเร็จ กรุณาลองใหม่")],
-        )
-        return
-
-    # EasySlip V2 success
-    if result.get("success") is True:
-        data = result.get("data") or {}
-
-        # ====== รับเฉพาะสลิปของ “วันนี้” ตามเวลาไทย ======
-        # ต้องเช็กก่อน isDuplicate / claim_trans_ref เพื่อให้สลิปคนละวัน
-        # ถูกแจ้งว่า “ไม่ใช่ของวันนี้” และไม่ถูกบันทึกว่าใช้งานแล้วในฐานข้อมูลบอท
-        is_today, date_detail = validate_slip_is_today(data)
-        if not is_today:
-            reply_line(
-                reply_token,
-                [error_flex("slip_wrong_date", date_detail)],
-            )
-            return
-
-        # EasySlip can expose isDuplicate in success data.
-        if data.get("isDuplicate") is True:
-            reply_line(reply_token, [error_flex("duplicate_slip")])
-            return
-
-        # When matchAccount=true, require a matched account.
-        if VERIFY_MATCH_ACCOUNT and data.get("matchedAccount") is None:
-            reply_line(reply_token, [error_flex("account_not_match")])
-            return
-
-        # Optional second duplicate-protection layer using SQLite.
-        if not claim_trans_ref(data):
-            reply_line(reply_token, [error_flex("duplicate_slip")])
-            return
-
-        reply_line(reply_token, [success_flex(data)])
-        return
-
-    # บาง error response ของ EasySlip อาจแนบ data/rawSlip กลับมาด้วย
-    # ถ้ามีวันที่สลิปและเป็นคนละวัน ให้กติกา “วันนี้เท่านั้น” มาก่อน error อื่น
-    error_data = result.get("data") or {}
-    if isinstance(error_data, dict) and ((error_data.get("rawSlip") or {}).get("date")):
-        is_today, date_detail = validate_slip_is_today(error_data)
-        if not is_today:
-            reply_line(
-                reply_token,
-                [error_flex("slip_wrong_date", date_detail)],
-            )
-            return
-
-
-    code, detail = normalize_easyslip_error(result)
-
-    # Support uppercase error codes from some V2 responses.
-    alias = {
-        "slip_not_found": "slip_not_found",
-        "qrcode_not_found": "qrcode_not_found",
-        "invalid_image_format": "invalid_image_format",
-        "image_size_too_large": "image_size_too_large",
-        "slip_pending": "slip_pending",
-    }
-    code = alias.get(code, code)
-
-    reply_line(reply_token, [error_flex(code, detail)])
+        print("[EasySlip] request error:", type(exc).__name__)
+        message = error_flex("easyslip_unavailable")
+    else:
+        message = _verified_slip_message(result)
+    reply_line(reply_token, [message])
 
 
 # =========================
