@@ -242,8 +242,8 @@ body:has(dialog[open]){overflow:hidden}
  .brand{font-size:18px}
  .brand svg{width:31px;height:31px}
  .intro{height:112px;padding:0 var(--pad)}
- .intro p{font-size:12px;gap:5px;margin-top:3px}
- .intro .dot{margin:0 1px;width:3px;height:3px}
+ .intro p{flex-direction:column;align-items:flex-start;gap:0;line-height:1.5;font-size:13px;margin-top:3px}
+ .intro .dot{display:none}
  .intro p .ico{display:none}
  h1{font-size:31px;letter-spacing:-.6px}
  #stats{grid-template-columns:repeat(4,minmax(0,1fr));padding:13px 0 15px}
@@ -275,7 +275,7 @@ body:has(dialog[open]){overflow:hidden}
 }
 @media(max-width:460px){
  .intro{height:clamp(96px,46vw - 83px,112px)}
- .intro p{font-size:11.5px}
+ .intro p{font-size:12px}
 }
 @media(max-width:390px){
  :root{--pad:14px}
@@ -287,13 +287,8 @@ body:has(dialog[open]){overflow:hidden}
  .trail{gap:8px}
  .subhead{font-size:13px}
 }
-@media(max-width:380px){
- .intro p{font-size:11px}
-}
 @media(max-width:370px){
  .scene{right:min(0px,100% - 319px)}
- .intro p{flex-direction:column;align-items:flex-start;gap:0;line-height:1.48}
- .intro .dot{display:none}
  h1{font-size:28px}
  .metric>div .label{font-size:12px}
  .identity{gap:9px}
@@ -301,6 +296,7 @@ body:has(dialog[open]){overflow:hidden}
  .crest{width:41px;height:41px}
 }
 @media(max-width:350px){
+ .intro p{font-size:11px}
  .brand{font-size:17px;gap:5px}
  .brand svg{width:27px;height:27px}
  .actions{gap:6px}
@@ -552,7 +548,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
    <div class="scene" aria-hidden="true"></div>
    <div class="intro">
     <h1 id="title">ประวัติสกอ</h1>
-    <p><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2M16 4.6a3.5 3.5 0 0 1 0 6.8M19 14a4.3 4.3 0 0 1 3 4v2"/></svg>รวมทุกกลุ่ม LINE<span class="dot"></span><span id="scope">ทุกช่วงเวลา</span></p>
+    <p><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2M16 4.6a3.5 3.5 0 0 1 0 6.8M19 14a4.3 4.3 0 0 1 3 4v2"/></svg>รวมทุกกลุ่ม LINE<span class="dot"></span><span id="scope">บันทึกตั้งแต่ <time datetime="2026-12-24">24 ธ.ค. 2569</time></span></p>
    </div>
   </div>
   <div id="stats" role="group" aria-label="ภาพรวมทุกค่าย"></div>
@@ -646,7 +642,6 @@ $('detail').addEventListener('close',()=>{
 })
 $('tool').innerHTML=icon('reload')+'อัปเดตข้อมูล'
 $('tool').onclick=()=>location.reload()
-const demo=location.protocol==='file:'
 const records=JSON.parse($('data').textContent)
 const num = n => n.toLocaleString('en-US')
 const rateText = g => g.rate < 0 ? '—' : +g.rate.toFixed(1)+'%'
@@ -684,7 +679,6 @@ function render(){
   if(latest) $('updated').textContent='รายการล่าสุด '+formatTime(latest)
   $('stats').innerHTML=`<div class="metric">${ring(all)}<div><div class="label">จุดทั้งหมด</div><b>${num(all.total)}</b></div></div>`+
     keys.map(k=>`<div class="metric ${k}"><div>${resultLabel(k)}<b>${num(all[k])}</b></div></div>`).join('')
-  $('scope').textContent=demo?'ข้อมูลตัวอย่าง':'ทุกช่วงเวลา'
   showRows()
 }
 // The symbol of a camp stays the same across sorting, search and reloads.
