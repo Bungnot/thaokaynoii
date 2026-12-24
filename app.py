@@ -1634,12 +1634,14 @@ def score_history_flex() -> dict:
 
 
 def _history_summary(db):
-    # Only five rows per camp leave SQLite. Counts still cover the entire history.
+    # Compute the Thai start date and counts BEFORE limiting the visible rounds.
+    # recorded is an ISO timestamp with an offset. SQLite normalizes it to UTC.
     rows = db.execute("""
         WITH ranked AS (
             SELECT name,result,recorded,id,
                 row_number() OVER (PARTITION BY name ORDER BY julianday(recorded) DESC,id DESC) AS n,
                 max(id) OVER (PARTITION BY name) AS revision,
+                min(date(recorded, '+7 hours')) OVER (PARTITION BY name) AS first_day,
                 count(*) OVER (PARTITION BY name) AS total,
                 sum(result='win') OVER (PARTITION BY name) AS win,
                 sum(result='lose') OVER (PARTITION BY name) AS lose,
@@ -1653,7 +1655,7 @@ def _history_summary(db):
         name = row["name"]
         if name not in groups:
             groups[name] = {key:row[key] for key in ("name","revision","total","win","lose","draw","pending")}
-            groups[name].update(latest=row["id"], items=[])
+            groups[name].update(latest=row["id"], first_day=row["first_day"], items=[])
         groups[name]["items"].append([name, row["result"], row["recorded"]])
     return list(groups.values())
 
@@ -1697,7 +1699,18 @@ def history_page(token):
         elif "latest" in request.args:
             response = _history_detail(db)
         else:
-            response = make_response(render_template("history.html", records=_history_summary(db)))
+            # Read the version and summary from the same snapshot. History is
+            # append-only between clears, and clearing can reuse SQLite row IDs.
+            db.execute("BEGIN")
+            last = db.execute("SELECT id,recorded,name,result FROM peh_history ORDER BY id DESC LIMIT 1").fetchone()
+            version = hashlib.sha256(json.dumps(list(last)).encode()).hexdigest()[:24] if last else "empty"
+            if request.args.get("sync") == version:
+                response = make_response("", 204)
+            elif "sync" in request.args:
+                response = jsonify(version=version, records=_history_summary(db))
+            else:
+                response = make_response(render_template(
+                    "history.html", records=_history_summary(db), history_version=version))
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Robots-Tag"] = "noindex, nofollow"
