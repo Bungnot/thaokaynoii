@@ -238,6 +238,8 @@ def init_db():
             room TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL)""")
         cur.execute("""CREATE TABLE IF NOT EXISTS peh_events (
             room TEXT, event_id TEXT, PRIMARY KEY(room,event_id))""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS score_history_cooldown (
+            room TEXT PRIMARY KEY, until_ms INTEGER NOT NULL)""")
         # Additive migration. Existing receipts and score rows remain intact.
         if "amount_satang" not in {r["name"] for r in cur.execute("PRAGMA table_info(used_slips)")}:
             cur.execute("ALTER TABLE used_slips ADD COLUMN amount_satang INTEGER")
@@ -1504,6 +1506,14 @@ def _display_name_for_uid(event: dict, target_uid: str) -> str:
 # =========================
 # PEH helpers
 # =========================
+try:
+    SCORE_COOLDOWN_SECONDS = int(os.getenv("SCORE_COOLDOWN_SECONDS", "30"))
+except ValueError:
+    SCORE_COOLDOWN_SECONDS = 30
+if not 1 <= SCORE_COOLDOWN_SECONDS <= 86400:
+    SCORE_COOLDOWN_SECONDS = 30
+
+
 def _source_key(event: dict) -> str:
     source = event.get("source") or {}
     return (
@@ -1512,6 +1522,20 @@ def _source_key(event: dict) -> str:
         or source.get("userId")
         or "global"
     )
+
+
+def _reserve_score_history(room):
+    """One shared Flex reply per chat. Rejected requests never extend the wait."""
+    now = time.time_ns() // 1_000_000
+    until = now + SCORE_COOLDOWN_SECONDS * 1000
+    with closing(get_db()) as db, db:
+        # One atomic write also covers simultaneous requests on different threads.
+        claimed = db.execute("""
+            INSERT INTO score_history_cooldown(room,until_ms) VALUES (?,?)
+            ON CONFLICT(room) DO UPDATE SET until_ms=excluded.until_ms
+            WHERE score_history_cooldown.until_ms <= ?
+        """, (room, until, now)).rowcount
+    return until if claimed else None
 
 
 def _scores(key):
@@ -2218,6 +2242,13 @@ def handle_text(event: dict):
     user_id = source.get("userId")
     is_admin = is_admin_uid(user_id)
 
+    history_command = text in ("เช็คสกอ", "ประวัติสกอ")
+    reserved_until = None
+    if history_command and not is_admin:
+        room = _source_key(event)
+        reserved_until = _reserve_score_history(room)
+        if reserved_until is None:
+            return  # Stay silent, even when another member uses the other alias.
 
     review = re.fullmatch(r"ตรวจยอด(?:\s+(\d{4}-\d{2}-\d{2}))?(?:\s+(\d{1,6}))?", text)
     if text == "ยอดฝาก" or review:
@@ -2462,8 +2493,17 @@ def handle_text(event: dict):
         return
 
 
-    if text in ("เช็คสกอ", "ประวัติสกอ"):
-        reply_line(reply_token, [score_history_flex()])
+    if history_command:
+        sent = False
+        try:
+            response = reply_line(reply_token, [score_history_flex()])
+            sent = response is None or response.ok
+        finally:
+            if reserved_until is not None and not sent:
+                # A failed send must not clear a newer request's reservation.
+                with closing(get_db()) as db, db:
+                    db.execute("DELETE FROM score_history_cooldown WHERE room=? AND until_ms=?",
+                               (room, reserved_until))
         return
 
     if text in ("ล้างประวัติเปะ", "ล้างรายการ"):
@@ -2729,6 +2769,7 @@ def storage_ready():
                 ("slip_review","trans_ref,day,reason"), ("slip_jobs","event_id,state,response,updated"),
                 ("peh_scores","room,item"), ("peh_history","name,result,recorded"),
                 ("peh_links","room,token"), ("peh_events","room,event_id"),
+                ("score_history_cooldown","room,until_ms"),
                 ("line_users","uid,display_name"), ("bot_admins","uid"),
             ):
                 db.execute(f"SELECT {columns} FROM {table} LIMIT 0")
