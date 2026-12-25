@@ -240,6 +240,19 @@ def init_db():
             room TEXT, event_id TEXT, PRIMARY KEY(room,event_id))""")
         cur.execute("""CREATE TABLE IF NOT EXISTS score_history_cooldown (
             room TEXT PRIMARY KEY, until_ms INTEGER NOT NULL)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS history_access (
+            digest TEXT PRIMARY KEY, uid TEXT NOT NULL, purpose TEXT NOT NULL,
+            expires INTEGER NOT NULL, UNIQUE(uid,purpose))""")
+        # A change to an older round must invalidate cached results too. A
+        # monotonically increasing revision also protects against reused row IDs.
+        cur.execute("""CREATE TABLE IF NOT EXISTS history_state (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL)""")
+        cur.execute("INSERT OR IGNORE INTO history_state VALUES (1,0)")
+        for operation in ("INSERT", "UPDATE", "DELETE"):
+            cur.execute(f"""CREATE TRIGGER IF NOT EXISTS history_changed_{operation}
+                AFTER {operation} ON peh_history BEGIN
+                UPDATE history_state SET revision=revision+1 WHERE singleton=1;
+                END""")
         # Additive migration. Existing receipts and score rows remain intact.
         if "amount_satang" not in {r["name"] for r in cur.execute("PRAGMA table_info(used_slips)")}:
             cur.execute("ALTER TABLE used_slips ADD COLUMN amount_satang INTEGER")
@@ -1684,7 +1697,7 @@ def _history_summary(db):
     return list(groups.values())
 
 
-def _history_detail(db):
+def _history_detail(db, editor=False):
     # The row ID resolves the camp name without putting arbitrary names into URLs.
     latest = request.args.get("latest", type=int)
     offset = request.args.get("offset", 0, type=int)
@@ -1702,42 +1715,163 @@ def _history_detail(db):
         values.append(kind)
     rows = db.execute(f"""
         WITH rounds AS (
-            SELECT result,recorded,row_number() OVER (ORDER BY julianday(recorded),id) AS ordinal
+            SELECT id,result,recorded,row_number() OVER (ORDER BY julianday(recorded),id) AS ordinal
             FROM peh_history WHERE name=?
-        ) SELECT ordinal,result,recorded FROM rounds
+        ) SELECT ordinal,result,recorded,id FROM rounds
         {"WHERE result=?" if kind else ""}
         ORDER BY ordinal DESC LIMIT 51 OFFSET ?
     """, (*values,offset)).fetchall()
-    return jsonify(name=name, total=counts[0], revision=counts[1],
-                   items=[list(row) for row in rows[:50]], more=len(rows)>50)
+    data = dict(name=name, total=counts[0], revision=counts[1], version=_history_version(db),
+                items=[list(row[:3]) for row in rows[:50]], more=len(rows)>50)
+    if editor:
+        data["ids"] = [row["id"] for row in rows[:50]]
+    return jsonify(data)
+
+
+def _history_version(db):
+    return "v" + str(db.execute("SELECT revision FROM history_state WHERE singleton=1").fetchone()[0])
+
+
+_EDITOR_COOKIE = "score_editor"
+_EDITOR_SECONDS = 30 * 60
+
+
+def _issue_history_access(db, uid, purpose, seconds):
+    # Keep only a digest in SQLite and expire the previous key of this type.
+    key = secrets.token_urlsafe(32)
+    now = int(time.time())
+    db.execute("DELETE FROM history_access WHERE expires<=?", (now,))
+    db.execute("""INSERT OR REPLACE INTO history_access(digest,uid,purpose,expires)
+                  VALUES (?,?,?,?)""", (hashlib.sha256(key.encode()).hexdigest(), uid, purpose, now+seconds))
+    return key
+
+
+def _editor_uid(db, key, purpose="session"):
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
+        return None
+    row = db.execute("""SELECT a.uid FROM history_access a JOIN bot_admins b ON b.uid=a.uid
+                        WHERE a.digest=? AND a.purpose=? AND a.expires>?""",
+                     (hashlib.sha256(key.encode()).hexdigest(), purpose, int(time.time()))).fetchone()
+    return row[0] if row else None
+
+
+def _history_editor_flex(uid):
+    # Only the private LINE conversation receives this one-time link.
+    base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+    if not base and os.getenv("RAILWAY_PUBLIC_DOMAIN"):
+        base = "https://" + os.environ["RAILWAY_PUBLIC_DOMAIN"]
+    if not base.startswith("https://") and not base.startswith(("http://127.0.0.1:", "http://localhost:")):
+        return text_message("กรุณาตั้งค่า PUBLIC_BASE_URL เป็นที่อยู่เว็บ HTTPS ของบอท")
+    with closing(get_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM bot_admins WHERE uid=?", (uid,)).fetchone():
+            return text_message("คำสั่งนี้ใช้ได้เฉพาะแอดมิน")
+        path = url_for("history_editor", token=_shared_history_token(db))
+        link = base + path + "#access=" + _issue_history_access(db, uid, "login", 300)
+    return {"type":"flex", "altText":"จัดการประวัติสกอสำหรับแอดมิน",
+            "contents":{"type":"bubble","body":{"type":"box","layout":"vertical","spacing":"md",
+            "backgroundColor":"#20116F","contents":[
+                {"type":"text","text":"จัดการประวัติสกอ","weight":"bold","size":"xl","color":"#FFFFFF"},
+                {"type":"text","text":"เลือกค่ายเพื่อแก้ไขหรือลบทีละรอบบนเว็บ สกอใน LINE จะคงเดิม",
+                 "size":"sm","wrap":True,"color":"#EAE8FF"},
+                {"type":"text","text":"ลิงก์ส่วนตัว ใช้ครั้งเดียวภายใน 5 นาที ห้ามส่งต่อ",
+                 "size":"sm","wrap":True,"color":"#FFDB8C"},
+                {"type":"button","style":"secondary","color":"#FFCB65","height":"md",
+                 "action":{"type":"uri","label":"เปิดโหมดแอดมิน","uri":link}}
+            ]}}}
+
+
+def _history_editor_post(db):
+    if (not request.is_json or request.headers.get("X-Score-Editor") != "1"
+            or request.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+        abort(403)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        abort(400)
+    action = body.get("action")
+    db.execute("BEGIN IMMEDIATE")
+    if action == "login":
+        uid = _editor_uid(db, body.get("access"), "login")
+        if not uid:
+            abort(403)
+        db.execute("DELETE FROM history_access WHERE uid=? AND purpose='login'", (uid,))
+        key = _issue_history_access(db, uid, "session", _EDITOR_SECONDS)
+        response = jsonify(ok=True)
+        response.set_cookie(_EDITOR_COOKIE, key, max_age=_EDITOR_SECONDS, secure=True,
+                            httponly=True, samesite="Strict", path=request.path)
+        return response
+
+    uid = _editor_uid(db, request.cookies.get(_EDITOR_COOKIE))
+    if not uid:
+        abort(403)
+    if action == "logout":
+        db.execute("DELETE FROM history_access WHERE uid=? AND purpose='session'", (uid,))
+        response = jsonify(ok=True)
+        response.delete_cookie(_EDITOR_COOKIE, path=request.path, secure=True, httponly=True, samesite="Strict")
+        return response
+    record_id = body.get("id")
+    if type(record_id) is not int or not 0 < record_id < 2**63:
+        abort(400)
+    if body.get("version") != _history_version(db):
+        abort(409)
+    if action == "delete":
+        if body.get("confirm") is not True:
+            abort(400)
+        changed = db.execute("DELETE FROM peh_history WHERE id=?", (record_id,))
+    elif action == "edit":
+        name, result = body.get("name"), body.get("result")
+        if not isinstance(name, str) or result not in ("win","lose","draw","pending"):
+            abort(400)
+        name = " ".join(name.split())
+        if not name or len(name)>5000 or re.search(r"[\x00-\x1f\ud800-\udfff]", name):
+            abort(400)
+        changed = db.execute("UPDATE peh_history SET name=?,result=? WHERE id=?", (name,result,record_id))
+    else:
+        abort(400)
+    if changed.rowcount != 1:
+        abort(409)
+    return jsonify(records=_history_summary(db), version=_history_version(db))
 
 
 @app.get("/history/<token>")
 def history_page(token):
+    return _serve_history(token, False)
+
+
+@app.route("/history/<token>/editor", methods=["GET","POST"])
+def history_editor(token):
+    return _serve_history(token, True)
+
+
+def _serve_history(token, private):
     with closing(get_db()) as db, db:
         link = db.execute("SELECT room FROM peh_links WHERE token=?", (token,)).fetchone()
-        if not link:
+        if not link or (private and link[0] != _SHARED_HISTORY_KEY):
             abort(404)
+        editor = private and bool(_editor_uid(db, request.cookies.get(_EDITOR_COOKIE)))
         if link[0] != _SHARED_HISTORY_KEY:
             response = redirect(url_for("history_page", token=_shared_history_token(db)))
+        elif private and request.method == "POST":
+            response = _history_editor_post(db)
+        elif private and not editor and ("latest" in request.args or "sync" in request.args):
+            abort(403)
         elif "latest" in request.args:
-            response = _history_detail(db)
+            response = _history_detail(db, editor)
         else:
-            # Read the version and summary from the same snapshot. History is
-            # append-only between clears, and clearing can reuse SQLite row IDs.
             db.execute("BEGIN")
-            last = db.execute("SELECT id,recorded,name,result FROM peh_history ORDER BY id DESC LIMIT 1").fetchone()
-            version = hashlib.sha256(json.dumps(list(last)).encode()).hexdigest()[:24] if last else "empty"
+            version = _history_version(db)
             if request.args.get("sync") == version:
                 response = make_response("", 204)
             elif "sync" in request.args:
                 response = jsonify(version=version, records=_history_summary(db))
             else:
                 response = make_response(render_template(
-                    "history.html", records=_history_summary(db), history_version=version))
+                    "history.html", records=_history_summary(db), history_version=version,
+                    history_mode="editor" if editor else ("login" if private else "public")))
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     return response
 
 
@@ -2241,6 +2375,16 @@ def handle_text(event: dict):
     source = event.get("source") or {}
     user_id = source.get("userId")
     is_admin = is_admin_uid(user_id)
+
+    if text in ("จัดการสกอ", "แก้ประวัติสกอ"):
+        private = source.get("type") == "user" and not source.get("groupId") and not source.get("roomId")
+        if private and is_admin:
+            reply_line(reply_token, [_history_editor_flex(user_id)])
+        elif private:
+            reply_line(reply_token, [text_message("คำสั่งนี้ใช้ได้เฉพาะแอดมิน")])
+        elif is_admin:
+            reply_line(reply_token, [text_message("พิมพ์ จัดการสกอ ในแชทส่วนตัวกับบอทเพื่อเปิดหน้าแก้ไข")])
+        return
 
     history_command = text in ("เช็คสกอ", "ประวัติสกอ")
     reserved_until = None
@@ -2770,6 +2914,7 @@ def storage_ready():
                 ("peh_scores","room,item"), ("peh_history","name,result,recorded"),
                 ("peh_links","room,token"), ("peh_events","room,event_id"),
                 ("score_history_cooldown","room,until_ms"),
+                ("history_state","singleton,revision"), ("history_access","digest,uid,purpose,expires"),
                 ("line_users","uid,display_name"), ("bot_admins","uid"),
             ):
                 db.execute(f"SELECT {columns} FROM {table} LIMIT 0")
