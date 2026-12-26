@@ -456,6 +456,8 @@ def init_schema(db):
         """CREATE TABLE IF NOT EXISTS mx_review (
            event TEXT PRIMARY KEY, owner TEXT NOT NULL, payload TEXT NOT NULL)""",
         "CREATE INDEX IF NOT EXISTS mx_review_owner ON mx_review(owner)",
+        """CREATE TABLE IF NOT EXISTS mx_camp_since (
+           room TEXT PRIMARY KEY, starts TEXT NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS mx_lists (
            room TEXT PRIMARY KEY, stamp INTEGER NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS mx_commands (
@@ -575,6 +577,15 @@ def _apply_announcement(db,room,active,uid,mid,stamp,names):
     db.execute("""INSERT INTO mx_rooms(room,owner,opened,camps) VALUES (?,?,?,?)
                   ON CONFLICT(room) DO UPDATE SET camps=excluded.camps""",
                (room,uid,stamp,json.dumps(names,ensure_ascii=False)))
+    # A repeated list extends the same round for retained names. A late delivery
+    # must not create a post under a name that was added after that message.
+    previous = db.execute("SELECT starts FROM mx_camp_since WHERE room=?",(room,)).fetchone()
+    starts = json.loads(previous[0]) if previous else {}
+    if active:
+        for name in json.loads(active['camps']):
+            starts.setdefault(_norm(name),active['opened'])
+    starts = {_norm(name):starts.get(_norm(name),stamp) for name in names}
+    db.execute("INSERT OR REPLACE INTO mx_camp_since VALUES (?,?)",(room,json.dumps(starts)))
     # Previously confirmed rows stay intact. Retire only open posts for removed camps.
     known = {_norm(name) for name in names}
     old = db.execute("""SELECT p.mid,p.camp,c.names FROM mx_nodes p
@@ -701,6 +712,12 @@ def _record(db, room, active, uid, mid, stamp, text, parent, confirm):
         offer = _read_offer(text,json.loads(active['camps']))
         if not offer:
             return
+        latest = db.execute("SELECT stamp FROM mx_lists WHERE room=?",(room,)).fetchone()
+        if latest and stamp < latest[0]:
+            current = db.execute("SELECT starts FROM mx_camp_since WHERE room=?",(room,)).fetchone()
+            starts = json.loads(current[0]) if current else {}
+            if any(stamp < starts.get(_norm(n),active['opened']) for n in (offer[4] or [offer[0]])):
+                return
         db.execute("""INSERT INTO mx_nodes(room,mid,sender,name,stamp,state,camp,label,side,amount)
                       VALUES (?,?,?,?,?,'post',?,?,?,?)""",
                    (room,mid,uid,_player(db,uid),stamp,*offer[:4]))
@@ -733,6 +750,7 @@ def _record(db, room, active, uid, mid, stamp, text, parent, confirm):
 def _close_room(db,room,stamp):
     db.execute('DELETE FROM mx_nodes WHERE room=?',(room,))
     db.execute('DELETE FROM mx_candidates WHERE room=?',(room,))
+    db.execute('DELETE FROM mx_camp_since WHERE room=?',(room,))
     db.execute('DELETE FROM mx_rooms WHERE room=?',(room,))
     db.execute('INSERT OR REPLACE INTO mx_lists VALUES (?,?)',(room,stamp))
 
@@ -842,7 +860,13 @@ main{width:min(100%,420px);background:#fff;border-radius:24px;padding:32px;box-s
 span{font-size:13px;font-weight:bold;background:#e8f6ef;color:#126344;border-radius:10px;padding:7px 12px}b{color:#057347}
 input,button{font:inherit;width:100%;padding:12px;border:1px solid #bdd3cc;border-radius:10px}
 button{background:#126344;color:white;font-weight:bold;cursor:pointer;margin-top:10px}button:disabled{opacity:.6}summary{cursor:pointer;font-size:14px;color:#356653;margin-bottom:10px}#error{color:#a63220;font-size:14px}
-</style></head><body><main><span>เถ้าแก่น้อย · สำหรับแอดมิน</span>
+
+body{background:radial-gradient(ellipse at 50% 5%,#e3ddff,transparent 65%),#f4f5fc;color:#212144}
+main{min-width:0;box-shadow:0 18px 60px #33217518;padding:clamp(21px,6vw,34px);border:1px solid #ebe8fb}
+header{display:flex;align-items:center;gap:10px;font-weight:bold;color:#5035bb}
+button{background:#5438cc;border-color:#5438cc}input{border-color:#d1cdef;background:#fafaff}
+b,summary{color:#5035bb}p{color:#585c79}
+</style></head><body><main><header><svg width="38" height="38" viewBox="0 0 40 40" aria-hidden="true"><defs><linearGradient id="stamp" x2=".89" y2=".9"><stop stop-color="#8870ff"/><stop offset="1" stop-color="#4930c8"/></linearGradient></defs><rect x="1" y="1" width="38" height="38" rx="12" fill="url(#stamp)"/><g transform="translate(21 18) rotate(-45)"><path fill="#ffbc49" d="M-4-2.7Q-10-9-13-7l2 5v4l-2 5Q-9 9-4 3Z"/><path d="M-9-3Q3-10 13 0 3 10-9 3Z" fill="white"/><circle cx="2" r="2.7" fill="#5a41d9"/><path d="M-10-1.8q-4-1-8 2 3.6 2.6 8 1.6z" fill="#ffe474"/></g><path d="m10 8 1 3 3 1-3 1-1 3-1-3-3-1 3-1zm19 15 .9 2.6 2.5 1-2.5.8L29 30l-.9-2.6-2.5-.8 2.5-1z" fill="#fff4c8"/></svg>เถ้าแก่น้อย</header>
 <h1>ตารางร่วมของแอดมิน</h1>
 <p id="state">พิมพ์ <b>เชื่อมเว็บ</b> ในแชทส่วนตัวกับบอท แล้ววางรหัสที่ได้รับภายใน 5 นาที</p>
 <div id="error" role="alert"></div>
