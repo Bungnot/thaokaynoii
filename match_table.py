@@ -673,6 +673,14 @@ def _resolve(db, room, owner, child, parent):
         take = parent
     else:
         return
+    db.execute("UPDATE mx_nodes SET state='done' WHERE room=? AND mid IN (?,?)",
+               (room,take['mid'],mid))
+    # Consume this reply once, but leave the original offer open for other players.
+    # Only the two actual participants count, not the owner of the group announcement.
+    admins = db.execute("SELECT COUNT(*) FROM bot_admins WHERE uid IN (?,?)",
+                        (maker,take['sender'])).fetchone()[0]
+    if admins == 2:
+        return  # No board row or ambiguous-name review for an admin-only match.
     amount = take['amount']
     a,b = post['name'],take['name']
     if _norm(a)==_norm(b):
@@ -691,8 +699,6 @@ def _resolve(db, room, owner, child, parent):
     else:
         db.execute('INSERT INTO mx_queue(owner,event,payload) VALUES(?,?,?)',
                    (owner,event,json.dumps(payload,ensure_ascii=False)))
-    db.execute("UPDATE mx_nodes SET state='done' WHERE room=? AND mid IN (?,?)",
-               (room,take['mid'],mid))
 
 
 def _record(db, room, active, uid, mid, stamp, text, parent, confirm):
