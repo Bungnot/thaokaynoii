@@ -1,5 +1,6 @@
 from contextlib import closing
 import secrets
+import match_table
 from flask import render_template, make_response, redirect, url_for
 import os
 import hmac
@@ -270,6 +271,7 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS slip_date_idx ON used_slips(slip_date)")
         cur.execute("CREATE INDEX IF NOT EXISTS score_room ON peh_scores(room,id)")
         cur.execute("CREATE INDEX IF NOT EXISTS history_room ON peh_history(room,id)")
+        match_table.init_schema(conn)
         conn.commit()
         cur.close()
 
@@ -2733,6 +2735,11 @@ def handle_text(event: dict):
         return
 
 
+    # Handle the table only when no original command claimed this message.
+    match_table.handle(event, text, is_admin, get_db, _issue_history_access,
+                       lambda msg: reply_line(reply_token, [text_message(msg)]))
+
+
 def _verified_slip_message(result: dict, job=None) -> dict:
     data = result.get("data")
     data = data if isinstance(data, dict) else {}
@@ -2982,6 +2989,7 @@ def webhook():
     return ("Retry notification", 503) if retry and only_images else ("OK", 200)
 
 
+match_table.install(app, get_db, _issue_history_access, _editor_uid)
 init_db()
 
 if __name__ == "__main__":
