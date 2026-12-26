@@ -7,7 +7,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" type="image/png" href="https://img2.pic.in.th/pic/unnamed-61092ef0931d49b03.jpg">
-    <title>เถ้าแก่น้อย · ตารางกรอกแผล</title>
+    <title>เถ้าแก่น้อย · ตารางร่วมของแอดมิน</title>
 
     <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
@@ -1195,7 +1195,7 @@
         .reindeer-container { top: 3vh; bottom: auto; z-index: 6; }
         .sleigh-art { width: clamp(240px, 28vw, 400px); }
 </style>
-</head>
+<style>#welcome-screen {display:none!important}</style></head>
 <body class="theme-christmas">
     <canvas id="confetti-canvas"></canvas>
     <canvas class="snow-canvas" id="snowCanvas"></canvas>
@@ -1983,13 +1983,7 @@ function playSound(soundName) {
 }
 
 const adminScope='__MX_STORE__';
-const STORAGE_KEYS = {
-    savedTables: adminScope+'.savedTables',
-    historyData: adminScope+'.historyData',
-    payerFeeArchive: adminScope+'.payerFeeArchive',
-    usageGuideCollapsed: 'usageGuideCollapsed'
-};
-
+const STORAGE_KEYS = {usageGuideCollapsed:'usageGuideCollapsed'};
 let historyData = [];
 let payerFeeArchive = [];
 let totalDeletedProfit = 0;
@@ -2173,26 +2167,9 @@ function injectUsageGuide() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-    const savedHistory = localStorage.getItem(STORAGE_KEYS.historyData);
-    if (savedHistory) {
-        historyData = JSON.parse(savedHistory);
-        totalDeletedProfit = historyData.reduce((sum, item) => sum + (item.profit || 0), 0);
-        closedCampCount = historyData.length;
-    }
-
-    const savedPayerArchive = localStorage.getItem(STORAGE_KEYS.payerFeeArchive);
-    if (savedPayerArchive) {
-        try {
-            payerFeeArchive = JSON.parse(savedPayerArchive) || [];
-        } catch (error) {
-            payerFeeArchive = [];
-            console.warn('payerFeeArchive parse error:', error);
-        }
-    }
-
     injectUsageGuide();
     updateClosedCampDisplay(); // ✅ แสดงผลทันทีตอนเข้าเว็บ
-    loadData(); 
+    mxRefresh(mxCurrent);
     document.addEventListener('keydown', handleGlobalKeyDown);
 });
 
@@ -2234,7 +2211,7 @@ function refreshAllBadges() {
 
 // --- 1. เพิ่มเสียงตอนพิมพ์ (Auto Save) ---
 let mxBatch = false;
-let mxStored = localStorage.getItem(STORAGE_KEYS.savedTables);
+
 function saveData(localOnly = false) {
     if (mxBatch) return;
     const data = [];
@@ -2248,13 +2225,12 @@ function saveData(localOnly = false) {
                 const nameTds = r.querySelectorAll("td");
                 const chaserMarked = nameTds[0]?.querySelector('.btn-name-mark')?.classList.contains('active') ? 1 : 0;
                 const holderMarked = nameTds[2]?.querySelector('.btn-name-mark')?.classList.contains('active') ? 1 : 0;
-                rows.push([cells[0].value, cells[1].value, cells[2].value, (r.dataset.outcome || ""), chaserMarked, holderMarked, r.mxLine || null]);
+                rows.push([cells[0].value, cells[1].value, cells[2].value, (r.dataset.outcome || ""), chaserMarked, holderMarked, r.mxLine || null, (r.mxId ||= mxId())]);
             }
         });
-        data.push({ title, rows });
+        data.push({ title, rows, id:(table.mxId ||= mxId()) });
     });
-    localStorage.setItem(STORAGE_KEYS.savedTables, JSON.stringify(data));
-    mxStored = localStorage.getItem(STORAGE_KEYS.savedTables);
+    if(!localOnly) mxChanged(data);
     refreshAllBadges();
     updateDashboardStats();
   
@@ -2263,16 +2239,6 @@ function saveData(localOnly = false) {
     updateNameSummary(); // <--- เพิ่มบรรทัดนี้
     updateIndividualTableSummaries(); // <--- เพิ่มบรรทัดนี้ไว้ท้ายสุดของฟังก์ชัน saveData
 
-        // ✅ เพิ่มบรรทัดนี้
-  //  updateBungAndCampSummary();
-    
-    // แสดง Badge แจ้งเตือน และเล่นเสียงเบาๆ ตอนบันทึก
-    const badge = document.getElementById("auto-save-alert");
-    if(badge) { 
-        badge.style.opacity = "1"; 
-        setTimeout(() => badge.style.opacity = "0", 1500); 
-    }
-    toastRateLimited('บันทึกอัตโนมัติเรียบร้อย', 'success', 2000);
 }
 
 function buildSummary(rows) {
@@ -2311,7 +2277,7 @@ function formatMoneySmart(value) {
 
 
 function savePayerFeeArchive() {
-    localStorage.setItem(STORAGE_KEYS.payerFeeArchive, JSON.stringify(payerFeeArchive));
+    saveData();
 }
 
 function getThaiMonthLabel(dateInput = new Date()) {
@@ -2747,19 +2713,6 @@ function confirmClearPayerFeeArchive() {
     modal.classList.add('active');
 }
 
-function loadData() {
-    selectedHotkeyTable = null;
-    const raw = localStorage.getItem(STORAGE_KEYS.savedTables);
-    if (!raw) return;
-    const data = JSON.parse(raw);
-    const container = document.getElementById("tables-container");
-    container.innerHTML = "";
-    mxBatch = true;
-    try { data.forEach(t => addTable(t.title, t.rows, true)); }
-    finally { mxBatch = false; }
-    saveData(true);
-}
-
 // 3. ฟังก์ชันการทำงานของตาราง
 
 function injectHotkeyTableStyles() {
@@ -3153,6 +3106,7 @@ function addTable(title = "", rows = null, isSilent = false) {
     container.appendChild(newTableWrapper);
     if (rows) newTableWrapper.querySelectorAll('tbody tr').forEach((tr,i) => {
         if (rows[i]?.[6]?.id) tr.mxLine = rows[i][6];
+        if (rows[i]?.[7]) tr.mxId = rows[i][7];
     });
     setTimeout(() => {
         newTableWrapper.style.transition = 'all 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275)';
@@ -3993,20 +3947,20 @@ function removeTable(button) {
                 cells[2]?.value || "",
                 (tr.dataset.outcome || ""),
                 chaserMarked,
-                holderMarked, tr.mxLine || null
+                holderMarked, tr.mxLine || null, (tr.mxId ||= mxId())
             ]);
         });
 
         // บันทึกประวัติ
         const closedAt = new Date();
         historyData.push({
-            title,
+            id:(tableContainer.mxId ||= mxId()), title,
             rows: rowsData,
             profit: finalProfit,
             timestamp: closedAt.toLocaleString("th-TH"),
             closedAtISO: closedAt.toISOString()
         });
-        localStorage.setItem(STORAGE_KEYS.historyData, JSON.stringify(historyData));
+    
 
         const payerArchiveRows = buildPayerArchiveRecords(rowsData, title, closedAt);
         if (payerArchiveRows.length) {
@@ -4018,7 +3972,6 @@ function removeTable(button) {
                 monthLabel: getThaiMonthLabel(closedAt),
                 rows: payerArchiveRows
             });
-            savePayerFeeArchive();
         }
 
         totalDeletedProfit += finalProfit;
@@ -4048,17 +4001,19 @@ function restoreLastDeleted() {
     totalDeletedProfit -= last.profit;
 
     // ถ้ากู้คืนค่ายล่าสุด ให้ดึงข้อมูลสรุปคนเสีย % ของค่ายล่าสุดออกจากคลังสะสมด้วย
-    if (payerFeeArchive.length) {
-        payerFeeArchive.pop();
-        savePayerFeeArchive();
-    }
+    payerFeeArchive = payerFeeArchive.filter(x=>x.closedAtISO!==last.closedAtISO);
 
     // ✅ ลดจำนวนค่ายที่ปิด
     closedCampCount = Math.max(0, closedCampCount - 1);
     updateClosedCampDisplay();
 
-    addTable(last.title, last.rows, true);
-    localStorage.setItem(STORAGE_KEYS.historyData, JSON.stringify(historyData));
+    mxBatch=true;
+    try {
+        addTable(last.title,last.rows,true);
+        document.getElementById('tables-container').lastElementChild.mxId=last.id;
+    } finally {mxBatch=false;}
+    saveData();
+
     updateDashboardStats();
 
     setTimeout(() => { isRestoring = false; }, 500);
@@ -4582,11 +4537,9 @@ function closeModal() {
 function clearAllHistory() {
     playSound('clear');
 
-    showConfirmModal("ยืนยันการล้างข้อมูล", 0, () => {
+    showConfirmModal("ล้างตารางและประวัติของแอดมินทุกคน", 0, () => {
         // ล้างเฉพาะข้อมูลทำงานรายวัน/ประวัติทั่วไป แต่คงคลังสรุปคนเสีย % แบบสะสมไว้
-        localStorage.removeItem(STORAGE_KEYS.savedTables);
-        localStorage.removeItem(STORAGE_KEYS.historyData);
-
+        document.getElementById('tables-container').replaceChildren();
         historyData = [];
         totalDeletedProfit = 0;
         closedCampCount = 0;
@@ -4596,7 +4549,7 @@ function clearAllHistory() {
         updateDashboardStats();
 
         playSound('success');
-        setTimeout(() => location.reload(), 500);
+        saveData();
     });
 }
 
@@ -5149,12 +5102,110 @@ function mxAmount(tr, price) {
         .reduce((sum,n) => sum + Number(n),0);
 }
 
+// The server owns the tables, history and fee archive. Only preferences live in localStorage.
+const mxInitial=__MX_INITIAL__;
+const mxClone=x=>JSON.parse(JSON.stringify(x));
+const mxEqual=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function mxId(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');}
+let mxRevision=mxInitial.revision, mxBase=mxInitial.board, mxCurrent=mxClone(mxBase);
+let mxNotify=()=>{};
+function mxChanged(tables) {
+    mxCurrent={tables,history:mxClone(historyData),fees:mxClone(payerFeeArchive)};
+    mxNotify();
+}
+function mxRefresh(board) {
+    mxBatch=true;
+    try {
+        historyData=mxClone(board.history);
+        payerFeeArchive=mxClone(board.fees);
+        totalDeletedProfit=historyData.reduce((total,t)=>total+t.profit,0);
+        closedCampCount=historyData.length;
+        const container=document.getElementById('tables-container');
+        const old=new Map(Array.from(container.querySelectorAll('.table-container'),t=>[t.mxId,t]));
+        for (const item of board.tables) {
+            let table=old.get(item.id);
+            if(!table){
+                addTable(item.title,[],true);
+                table=container.lastElementChild;
+                table.mxId=item.id;
+            }
+            old.delete(item.id);
+            const title=table.querySelector('.table-title-input');
+            if(title.value!==item.title) title.value=item.title;
+            const panel=table.querySelector('.custom-table'),body=panel.tBodies[0];
+            const existing=new Map(Array.from(body.rows,r=>[r.mxId,r]));
+            for (const [index,fields] of item.rows.entries()){
+                let tr=existing.get(fields[7]);
+                if(!tr) {
+                    tr=addRow(panel);
+                    tr.mxId=fields[7];
+                    if(fields[6]) tr.animate?.([{background:'#c3f5e2'},{background:'transparent'}],{duration:1500});
+                }
+                existing.delete(tr.mxId);
+                if(body.rows[index]!==tr) body.insertBefore(tr,body.rows[index]||null);
+                tr.mxLine=fields[6];
+                tr.dataset.outcome=fields[3];
+                const inputs=tr.querySelectorAll('input');
+                for(let i=0;i<3;i++) if(inputs[i].value!==fields[i]) inputs[i].value=fields[i];
+                for(const [side,marked] of [[0,fields[4]],[2,fields[5]]]){
+                    tr.cells[side].querySelector('.btn-name-mark').classList.toggle('active',!!marked);
+                    inputs[side].classList.toggle('name-input-marked',!!marked);
+                }
+            }
+            existing.forEach(r=>r.remove());
+            table.classList.toggle('outcome-win',!!item.rows.length && item.rows.every(r=>r[3]==='C'));
+            table.classList.toggle('outcome-lose',!!item.rows.length && item.rows.every(r=>r[3]==='H'));
+        }
+        old.forEach(t=>{if(selectedHotkeyTable===t) selectedHotkeyTable=null;t.remove();});
+        for (const [i,entry] of board.tables.entries()){
+            const tables=container.querySelectorAll('.table-container');
+            if(tables[i]?.mxId!==entry.id) {
+                const node=Array.from(tables).find(t=>t.mxId===entry.id);
+                container.insertBefore(node,tables[i]||null);
+            }
+        }
+    } finally {mxBatch=false;}
+    updateClosedCampDisplay();
+    saveData(true);
+}
+
+// Use immutable table and row IDs for concurrent changes. Never use screen positions
+// or display names as keys. Reject competing edits rather than silently losing one.
+function mxMerge(base,local,remote){
+    function single(b,l,r){
+        if(mxEqual(b,l))return r;
+        if(mxEqual(b,r)||mxEqual(l,r))return l;
+        throw Error('conflict');
+    }
+    function list(b,l,r,id,join){
+        const map=rows=>new Map(rows.map(x=>[id(x),x]));
+        const before=map(b),here=map(l),there=map(r);
+        const shared=h=>h.map(id).filter(k=>before.has(k)&&here.has(k)&&there.has(k));
+        const sequence=single(shared(b),shared(l),shared(r));
+        const order=mxEqual(sequence,shared(r))?[...there.keys(),...here.keys()]:[...here.keys(),...there.keys()];
+        const result=[];
+        for(const key of new Set(order)){
+            const old=before.get(key),mine=here.get(key),theirs=there.get(key);
+            if(old && mine && theirs) result.push(join(old,mine,theirs));
+            else {
+                const chosen=single(old,mine,theirs);
+                if(chosen!==undefined) result.push(chosen);
+            }
+        }
+        return result;
+    }
+    const rows=(b,l,r)=>list(b,l,r,x=>x[7],(o,m,t)=>o.map((v,i)=>single(v,m[i],t[i])));
+    const tables=list(base.tables,local.tables,remote.tables,x=>x.id,(o,m,t)=>({
+        title:single(o.title,m.title,t.title),rows:rows(o.rows,m.rows,t.rows),id:o.id
+    }));
+    return {tables,history:single(base.history,local.history,remote.history),fees:single(base.fees,local.fees,remote.fees)};
+}
+
+
 (() => {
-    const recentKey = adminScope+'.lineTable.v1.saved';
-    const normalize = s => s.normalize('NFC').toLowerCase().replace(/[\s\u200b\u200c\u200d\ufeff]+/g,'');
-    const $ = id => document.getElementById(id);
-    let session = null, timer = 0, ack = [], last = '', busy = false;
-    let bar, label, status, dialog, input, error, connect, stop;
+    const $=id=>document.getElementById(id);
+    let session=null,timer=0,busy=false;
+    let bar,label,status,dialog,error,stop;
     function report(state,text) {
         bar.dataset.state = state;
         label.textContent = session ? 'จัดการ' : 'เชื่อมเว็บ';
@@ -5183,7 +5234,7 @@ function mxAmount(tr, price) {
             choose.disabled=true;
             list.disabled=true;
             try {
-                await api(active,'choose',[],{id:row.id,camp:list.value});
+                await api('choose',{id:row.id,camp:list.value});
                 if (active===session && panel.dataset.event===row.id) showReview(null);
             } catch {
                 if (active===session && panel.dataset.event===row.id) {
@@ -5197,133 +5248,102 @@ function mxAmount(tr, price) {
         };
         panel.hidden=false;
     }
-    function put(row) {
-        const tables = Array.from(document.querySelectorAll('#tables-container .table-container'));
-        let table = tables.find(t => normalize(t.querySelector('.table-title-input').value) === normalize(row.camp));
-        if (!table) {
-            addTable(row.camp,[],true);
-            table = $('tables-container').lastElementChild;
-        }
-        const main = table.querySelector('.table-main-content table');
-        let tr = Array.from(main.querySelectorAll('tbody tr')).find(r =>
-            !r.mxLine && !r.dataset.outcome && !r.contains(document.activeElement)
-            && !r.querySelector('.btn-name-mark.active')
-            && Array.from(r.querySelectorAll('input')).every(c => c.value.trim()===''));
-        if (!tr) tr = addRow(main);
-        const cells = tr.querySelectorAll('input');
-        cells[0].value = row.chaser;
-        cells[1].value = row.price;
-        cells[2].value = row.holder;
-        tr.mxLine = {id:row.id,price:row.price,amount:row.amount};
-        tr.animate?.([{background:'#b5f6da'},{background:'transparent'}],{duration:1800});
-    }
-    function receive(rows) {
-        if (!rows.length) return 0;
-        if (localStorage.getItem(STORAGE_KEYS.savedTables)!==mxStored) throw Error('stale');
-        const seen = new Set(JSON.parse(localStorage.getItem(recentKey)||'[]'));
-        const visible = new Set(Array.from(document.querySelectorAll('#tables-container tbody tr'),r=>r.mxLine?.id));
-        let count = 0;
-        mxBatch=true;
-        try {
-            for (const row of rows) {
-                if (!/^[0-9a-f]{64}$/.test(row.id) || !Number.isSafeInteger(row.seq)
-                    || !Number.isSafeInteger(row.amount) || row.amount<=0 ||
-                    ![row.chaser,row.price,row.holder,row.camp].every(x=>typeof x==='string' && x.trim()))
-                    throw Error('invalid');
-                if (!seen.has(row.id) && !visible.has(row.id)) {
-                    put(row);
-                    count++;
-                }
-                seen.add(row.id);
-            }
-        } finally { mxBatch=false; }
-        // Only acknowledge after the browser has successfully persisted the whole batch.
-        saveData(true);
-        localStorage.setItem(recentKey,JSON.stringify(Array.from(seen).slice(-200)));
-        return count;
-    }
-    async function api(s,action,ids=[],fields={}) {
-        const ctrl = new AbortController();
-        const timeout = setTimeout(()=>ctrl.abort(),12000);
-        try {
+    async function api(action,fields={}){
+        const controller=new AbortController(), deadline=setTimeout(()=>controller.abort(),15000);
+        try{
             const res=await fetch('/table/feed',{
-                method:'POST',mode:'same-origin',credentials:'same-origin',redirect:'error',
-                cache:'no-store',referrerPolicy:'no-referrer',signal:ctrl.signal,
-                headers:{'X-Table-Scope':adminScope,'Content-Type':'application/json'},
-                body:JSON.stringify({action,ack:ids,...fields})
+                method:'POST',mode:'same-origin',credentials:'same-origin',cache:'no-store',redirect:'error',
+                signal:controller.signal,headers:{'X-Table-Scope':adminScope,'Content-Type':'application/json'},
+                body:JSON.stringify({action,...fields})
             });
-            if (res.status===401) throw Error('auth');
-            if (!res.ok) throw Error('unavailable');
+            if(res.status===401){session=null;location.replace('/table');throw Error('auth');}
+            if(res.status===422||res.status===413) throw Error('invalid');
+            if(!res.ok && !(res.status===409 && action==='save')) throw Error('offline');
             return await res.json();
-        } finally {clearTimeout(timeout);}
+        } finally {clearTimeout(deadline);}
     }
-    function forget(text) {
+    const dirty=()=>!mxEqual(mxCurrent,mxBase);
+    function schedule(delay){
         clearTimeout(timer);
-        session=null;
-        showReview(null);
-
-        ack=[];
-        last='';
-        report('off',text);
+        if(session && (!document.hidden||dirty())) timer=setTimeout(poll,delay);
     }
-    function schedule(ms) {
-        clearTimeout(timer);
-        if (session && !document.hidden) timer=setTimeout(poll,ms);
-    }
-    async function poll() {
-        if (!session || document.hidden || busy) return;
+    let noticeUntil=0;
+    async function poll(){
+        if(!session||busy) return;
         busy=true;
-        const active=session;
-        let delay=2200;
+        const outgoing=mxCurrent;
+        const writing=dirty();
+        let delay=1800;
         try {
-            const result=await api(active,'read',ack);
-            if (session!==active) return;
-            ack=[];
+            const result=await api(writing?'save':'read', {revision:mxRevision,...(writing?{board:outgoing}:{})});
+            if(!session) return;
             showReview(result.review);
-            const apply=()=>receive(result.rows);
-            const count=navigator.locks ? await navigator.locks.request('line-table-write',apply) : apply();
-            ack=result.rows.map(r=>r.seq);
-            if (ack.length) delay=180;
-            if (count) last='รับแล้ว '+count+' คู่ · '+result.rows.at(-1).camp+' · '+new Date().toLocaleTimeString('th-TH');
-            report('on',last || (result.rooms ? 'กำลังรับคู่จาก '+result.rooms+' กลุ่ม' : 'พร้อมแล้ว · รอประกาศชื่อค่ายจากแอดมิน'));
-        } catch(e) {
-            if (session!==active) return;
-            if (e.message==='auth') {forget('หมดเวลาเชื่อมต่อ');location.replace('/table/login');}
-            else if (e.message==='stale') {
-                report('warn','ตารางเปลี่ยนในแท็บอื่น · โหลดหน้าใหม่ก่อนรับคู่');
-                delay=0;
-            } else {
-                report('warn',e.name==='QuotaExceededError' ? 'พื้นที่เต็ม · คู่ยังรอในบอท' : 'ยังรับคู่ไม่ได้ · กำลังลองอีกครั้ง');
-                delay=6000;
+            if(result.saved) {
+                mxBase=outgoing;
+                mxRevision=result.revision;
+            } else if(result.board){
+                const remote=result.board;
+                let next=remote;
+                let conflict=false;
+                if(dirty()){
+                    try{next=mxMerge(mxBase,mxCurrent,remote);}
+                    catch{conflict=true;}
+                }
+                // A modal must not close a table against a total that has since changed.
+                if(document.getElementById('custom-modal')?.classList.contains('active')){
+                    closeModal();
+                    toastRateLimited('ตารางเปลี่ยนแล้ว กรุณาตรวจยอดอีกครั้ง','danger',0);
+                }
+                const prev=mxCurrent;
+                mxBase=remote;
+                mxRevision=result.revision;
+                mxCurrent=next;
+                if(!mxEqual(prev,next))mxRefresh(next);
+                if(conflict){
+                    noticeUntil=Date.now()+12000;
+                    report('warn','มีการแก้รายการเดียวกัน · ใช้ข้อมูลล่าสุดจากเว็บ กรุณาตรวจและแก้ใหม่');
+                }
             }
+            if(dirty()) {
+                delay=90;
+                report('on','กำลังบันทึก…');
+            } else if(Date.now()>noticeUntil) {
+                report('on',result.rooms?'ตารางร่วม · อัปเดตแล้ว · '+result.rooms+' กลุ่ม':'ตารางร่วม · รอประกาศชื่อค่ายจากแอดมิน');
+            }
+        } catch(e){
+            delay=4500;
+            if(session)report('warn',e.message==='invalid'?'ยังบันทึกไม่ได้ · ตรวจข้อมูลหรือขนาดตาราง':
+                dirty()?'ยังบันทึกไม่ได้ · อย่าเพิ่งปิดหน้านี้ กำลังลองใหม่':'ขาดการเชื่อมต่อ · กำลังลองใหม่');
         } finally {
             busy=false;
-            if (delay) schedule(delay);
+            schedule(delay);
         }
     }
-    function init() {
+    function init(){
         $('tables-container').insertAdjacentHTML('beforebegin',MX_UI);
-        bar=$('mx-bar'); status=$('mx-status'); label=$('mx-open');
-        dialog=$('mx-dialog'); stop=$('mx-stop'); error=$('mx-error');
-        label.onclick=()=>dialog.showModal();
+        bar=$('mx-bar');status=$('mx-status');label=$('mx-open');
+        dialog=$('mx-dialog');stop=$('mx-stop');error=$('mx-error');
+        label.onclick=()=>{error.textContent='';dialog.showModal();};
         $('mx-cancel').onclick=()=>dialog.close();
         stop.onclick=async()=>{
+            if(dirty()){error.textContent='รอให้บันทึกข้อมูลเสร็จก่อนออกจากระบบ';schedule(0);return;}
             stop.disabled=true;
-            try {
-                await api(session,'disconnect');
-                forget('ออกจากระบบแล้ว');
-                location.replace('/table/login');
-            } catch {
-                error.textContent='ออกจากระบบไม่ได้ ลองอีกครั้งหรือพิมพ์ ยกเลิกเชื่อมเว็บ ในแชทส่วนตัว';
-                stop.disabled=false;
-            }
+            try{
+                await api('disconnect');
+                session=null;clearTimeout(timer);location.replace('/table');
+            }catch{error.textContent='ออกจากระบบไม่ได้ ลองอีกครั้ง';stop.disabled=false;}
         };
+        session={};
+        mxNotify=()=>{if(dirty()) {report('on','กำลังบันทึก…');schedule(300);}};
+        window.addEventListener('beforeunload',e=>{
+            if(session&&dirty()){e.preventDefault();e.returnValue='';}
+        });
         document.addEventListener('visibilitychange',()=>schedule(0));
         window.addEventListener('pageshow',e=>{if(e.persisted)location.reload();else schedule(0);});
-        session={};
-        report('on','กำลังรับคู่…');
+        report('on','กำลังเชื่อมตารางร่วม…');
         schedule(0);
     }
+
     const MX_UI = `
     <style>
       #mx-bar,#mx-dialog {box-sizing:border-box;font:500 15px/1.55 Sarabun,Tahoma,sans-serif;color:#183a32}
@@ -5361,11 +5381,13 @@ function mxAmount(tr, price) {
     <dialog id="mx-dialog" aria-labelledby="mx-heading">
       <h2 id="mx-heading">รับคู่จาก LINE อัตโนมัติ</h2>
       <p>ประกาศชื่อค่ายและช่วงราคาในกลุ่มตามปกติ บอทจะกรอกคู่ที่ยืนยันแล้วให้โดยอัตโนมัติ</p>
-      <p>ตารางอยู่ในเบราว์เซอร์นี้ ใช้งานทีละแท็บ เมื่อครบ 12 ชั่วโมง ให้พิมพ์ <b>เปิดเว็บ</b> ในแชทส่วนตัวกับบอทอีกครั้ง</p>
+      <p>ตารางและประวัติใช้ร่วมกันทุกเครื่อง การแก้ไข ลบ หรือปิดยอดมีผลกับแอดมินทุกคน</p>
       <p id="mx-error" role="alert"></p>
       <div><button id="mx-stop" type="button">ออกจากระบบ</button><button id="mx-cancel" type="button">ปิด</button></div>
     </dialog>`;
     document.addEventListener('DOMContentLoaded',init);
+    document.addEventListener('DOMContentLoaded',()=>{document.getElementById('welcome-screen').hidden=true;});
+
 })();
 
 

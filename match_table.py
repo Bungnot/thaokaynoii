@@ -1,5 +1,6 @@
 """LINE reply matching for the existing table. No wallet, settlement or player notifications."""
 import base64
+import secrets
 import hashlib
 import json
 import os
@@ -443,6 +444,10 @@ def parse_confirm_command(text):
 
 def init_schema(db):
     for sql in (
+        """CREATE TABLE IF NOT EXISTS mx_board (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL,
+            body TEXT NOT NULL)""",
+        """INSERT OR IGNORE INTO mx_board VALUES(1,0,'{"tables":[],"history":[],"fees":[]}')""",
         """CREATE TABLE IF NOT EXISTS mx_rooms (
            room TEXT PRIMARY KEY, owner TEXT NOT NULL, opened INTEGER NOT NULL,
            camps TEXT NOT NULL)""",
@@ -766,9 +771,10 @@ def _private(db, uid, text, issue):
         base = 'https://'+os.environ['RAILWAY_PUBLIC_DOMAIN']
     if not _valid_origin(base):
         return 'ตั้ง PUBLIC_BASE_URL ใน Railway เป็นที่อยู่ HTTPS ของบอทก่อน'
-    key = issue(db,uid,'mx-login',300)
     if text in ('เปิดเว็บ','เว็บกรอกแผล'):
-        return 'เปิดเว็บกรอกแผลของคุณภายใน 5 นาที ลิงก์ใช้ได้ครั้งเดียว กรุณาเก็บไว้ส่วนตัว\n'+base+'/table/login#access='+key
+        return ('ตารางร่วมของแอดมิน บันทึกที่อยู่นี้ไว้ได้เลย\n'+base+'/table\n'
+                'เฉพาะครั้งแรกบนเครื่องใหม่ พิมพ์ เชื่อมเว็บ ในแชทส่วนตัวนี้เพื่อรับรหัส')
+    key = issue(db,uid,'mx-login',300)
     return 'LINE1.'+base64.urlsafe_b64encode((base+'|'+key).encode()).decode().rstrip('=')
 
 
@@ -829,7 +835,7 @@ def _valid_origin(value):
 
 _LOGIN_HTML = r'''<!doctype html>
 <html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>เปิดตารางแอดมิน</title>
+<title>ตารางร่วม · เถ้าแก่น้อย</title>
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 10% 0,#225443,transparent 60%),#082820;font:16px/1.7 Tahoma,sans-serif;color:#183e34}
 main{width:min(100%,420px);background:#fff;border-radius:24px;padding:32px;box-shadow:0 14px 70px #021b1580}h1{font-size:25px;margin:14px 0 0}p{margin:6px 0 18px}
@@ -837,11 +843,12 @@ span{font-size:13px;font-weight:bold;background:#e8f6ef;color:#126344;border-rad
 input,button{font:inherit;width:100%;padding:12px;border:1px solid #bdd3cc;border-radius:10px}
 button{background:#126344;color:white;font-weight:bold;cursor:pointer;margin-top:10px}button:disabled{opacity:.6}summary{cursor:pointer;font-size:14px;color:#356653;margin-bottom:10px}#error{color:#a63220;font-size:14px}
 </style></head><body><main><span>เถ้าแก่น้อย · สำหรับแอดมิน</span>
-<h1>เว็บกรอกแผล</h1><p id="state">พิมพ์ <b>เปิดเว็บ</b> ในแชทส่วนตัวกับบอท แล้วเปิดลิงก์ที่ได้รับภายใน 5 นาที</p>
+<h1>ตารางร่วมของแอดมิน</h1>
+<p id="state">พิมพ์ <b>เชื่อมเว็บ</b> ในแชทส่วนตัวกับบอท แล้ววางรหัสที่ได้รับภายใน 5 นาที</p>
 <div id="error" role="alert"></div>
-<details id="manual"><summary>ใช้รหัสจากคำสั่ง เชื่อมเว็บ</summary>
 <form id="entry"><input id="key" type="password" placeholder="วางรหัส LINE1. …" autocomplete="off" aria-label="รหัสเชื่อมเว็บ" required>
-<button id="submit">เข้าสู่ตาราง</button></form></details></main>
+<button id="submit">ยืนยันเครื่องนี้และเข้าตาราง</button></form>
+<p style="font-size:13px;color:#517368;margin:16px 0 0">จำเครื่องนี้ 30 วัน · ใช้ลิงก์เดิมได้ทุกครั้ง<br>ใช้เครื่องร่วมกับผู้อื่น ควรออกจากระบบเมื่อเสร็จ</p></main>
 <script>
 (()=>{
 const $=id=>document.getElementById(id);
@@ -857,8 +864,8 @@ async function login(key) {
         if(!res.ok) throw Error(res.status===401?'invalid':'network');
         location.replace('/table');
     }catch(e){
-        $('state').textContent='ขอลิงก์ใหม่โดยพิมพ์ เปิดเว็บ ในแชทส่วนตัวกับบอท';
-        $('error').textContent=e.message==='invalid'?'ลิงก์หรือรหัสไม่ถูกต้อง หมดอายุ หรือถูกใช้แล้ว':'เชื่อมต่อไม่ได้ ลองเปิดลิงก์จากบอทอีกครั้ง';
+        $('state').textContent='พิมพ์ เชื่อมเว็บ ในแชทส่วนตัวกับบอทเพื่อรับรหัสใหม่';
+        $('error').textContent=e.message==='invalid'?'ลิงก์หรือรหัสไม่ถูกต้อง หมดอายุ หรือถูกใช้แล้ว':'เชื่อมต่อไม่ได้ ลองอีกครั้ง';
         $('submit').disabled=false;
     }
 }
@@ -881,147 +888,236 @@ if(access){$('state').textContent='กำลังเปิดตารางข
 '''
 
 
-def install(app,get_db,issue,lookup):
-    # The existing Railway service serves the admin table and authenticates it separately
-    # from both the public score page and the web editor.
-    cookie_name = 'line_table_admin'
-    session_kind = 'mx-session:internal'
+# The board is common to registered bot admins. A queue item is retired in
+# the same SQLite transaction that adds it to the board, never by an individual tab.
+_DEVICE_SECONDS = 30*24*3600
+_COOKIE = 'line_table_admin'
+_BOARD_LIMIT = 16*1024*1024
 
-    def public_origin():
-        url = os.getenv('PUBLIC_BASE_URL','').rstrip('/')
-        domain = os.getenv('RAILWAY_PUBLIC_DOMAIN','')
-        return url or ('https://'+domain if domain else '')
+
+def _board_row(db):
+    return db.execute('SELECT revision,body FROM mx_board WHERE singleton=1').fetchone()
+
+
+def _save_board(db, board):
+    data=json.dumps(board,ensure_ascii=False,allow_nan=False,separators=(',',':'))
+    db.execute('UPDATE mx_board SET revision=revision+1,body=? WHERE singleton=1',(data,))
+
+
+def _collect_pairs(db):
+    # Caller holds a write transaction. This also imports unacknowledged
+    # deliveries left by the earlier per-device version.
+    rows = db.execute('SELECT seq,event,payload FROM mx_queue ORDER BY seq LIMIT 300').fetchall()
+    if not rows:
+        return
+    board=json.loads(_board_row(db)['body'])
+    camps={}
+    for table in board['tables']:
+        camps.setdefault(_norm(table['title']),table)
+    for queued in rows:
+        item=json.loads(queued['payload'])
+        key=_norm(item['camp'])
+        if key not in camps:
+            camps[key]={'id':secrets.token_hex(16),'title':item['camp'],'rows':[]}
+            board['tables'].append(camps[key])
+        records=camps[key]['rows']
+        meta={'id':queued['event'],'price':item['price'],'amount':item['amount']}
+        new=[item['chaser'],item['price'],item['holder'],'',0,0,meta,queued['event']]
+        blank=next((i for i,r in enumerate(records) if not any(r[:7])),None)
+        if blank is None:
+            records.append(new)
+        else:
+            records[blank]=new
+    _save_board(db,board)
+    db.execute('DELETE FROM mx_queue WHERE seq<=?',(rows[-1]['seq'],))
+
+
+def _snapshot(db):
+    if db.execute('SELECT 1 FROM mx_queue LIMIT 1').fetchone():
+        db.execute('BEGIN IMMEDIATE')
+        _collect_pairs(db)
+    return _board_row(db)
+
+
+def _validate_board(board):
+    # Only the documented fields can be persisted. In particular no arbitrary
+    # attributes may reach the original application's history/print templates.
+    def check(ok):
+        if not ok:
+            raise ValueError('invalid board')
+    def plain(s):
+        return (isinstance(s,str) and len(s)<=1024 and not re.search(r'[\x00-\x1f<>]',s))
+    def ident(s):
+        return isinstance(s,str) and re.fullmatch(r'[a-f0-9-]{16,64}',s)
+    def amount(n):
+        return type(n) in (int,float) and 0<=n<10**16
+    def safe_values(value):
+        if isinstance(value,dict):
+            for k,v in value.items():
+                check(re.fullmatch(r'[A-Za-z][A-Za-z0-9]*',k) and k not in ('constructor','prototype'))
+                safe_values(v)
+        elif isinstance(value,list):
+            for v in value:
+                safe_values(v)
+        elif isinstance(value,str):
+            check(plain(value))
+        elif value is not None:
+            check(amount(value))
+    check(isinstance(board,dict) and set(board)=={'tables','history','fees'})
+    check(all(isinstance(x,list) for x in board.values()))
+    safe_values(board)
+    tids=set()
+    rids=set()
+    for table in board['tables']+board['history']:
+        check(isinstance(table,dict) and plain(table['title']) and isinstance(table['rows'],list))
+        check(ident(table['id']) and table['id'] not in tids)
+        tids.add(table['id'])
+        for row in table['rows']:
+            check(isinstance(row,list) and len(row)==8 and all(plain(s) for s in row[:3]))
+            check(row[3] in ('','C','H') and row[4] in (0,1) and row[5] in (0,1))
+            check(ident(row[7]) and row[7] not in rids)
+            rids.add(row[7])
+            meta=row[6]
+            if meta is not None:
+                check(isinstance(meta,dict) and ident(meta['id']) and plain(meta['price']) and amount(meta['amount']))
+    for record in board['history']:
+        check(amount(record['profit']) and plain(record['timestamp']) and plain(record['closedAtISO']))
+        check(not re.search(r'["\x27\x60\\]',record['timestamp']))
+    for fee in board['fees']:
+        check(isinstance(fee,dict) and isinstance(fee['rows'],list))
+        for r in fee['rows']:
+            check(isinstance(r,dict) and plain(r['name']) and amount(r['fee']) and isinstance(r['camps'],list))
+            check(plain(r['monthLabel']) and re.fullmatch(r'\d{4}-\d{2}',r['monthKey']))
+
+
+def install(app,get_db,issue,lookup):
+    def api(status=200,**body):
+        result=jsonify(body)
+        result.status_code=status
+        result.headers['Cache-Control']='private, no-store'
+        return result
+
+    def origin_ok():
+        src=os.environ.get('PUBLIC_BASE_URL','').rstrip('/')
+        if not src and os.environ.get('RAILWAY_PUBLIC_DOMAIN'):
+            src='https://'+os.environ['RAILWAY_PUBLIC_DOMAIN']
+        return (_valid_origin(src) and request.headers.get('Origin')==src
+                and request.mimetype=='application/json')
+
+    def page(html):
+        response=app.response_class(html,content_type='text/html; charset=utf-8')
+        response.headers.update({'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer',
+                                 'X-Frame-Options':'DENY','X-Content-Type-Options':'nosniff'})
+        return response
+
+    def session_uid(db):
+        key=request.cookies.get(_COOKIE,'')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{43}',key):
+            return None
+        digest=hashlib.sha256(key.encode()).hexdigest()
+        row=db.execute("""SELECT a.uid FROM history_access a JOIN bot_admins b ON a.uid=b.uid
+            WHERE a.digest=? AND (a.purpose LIKE 'mx-session:device:%' OR a.purpose='mx-session:internal')
+            AND a.expires>?""",(digest,int(time.time()))).fetchone()
+        return row[0] if row else None
 
     def scope(uid):
         return hashlib.sha256(('line-table:'+uid).encode()).hexdigest()[:32]
 
-    def page(body):
-        response = app.response_class(body,content_type='text/html; charset=utf-8')
-        response.headers.update({'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer',
-                                 'X-Frame-Options':'DENY','X-Content-Type-Options':'nosniff'})
-        return response
+    @app.get('/table')
+    @app.get('/table/')
+    def table_workspace():
+        with closing(get_db()) as db,db:
+            uid=session_uid(db)
+            if not uid:
+                return page(_LOGIN_HTML)
+            snapshot=_snapshot(db)
+        with app.open_resource('table.html','rb') as source:
+            html=source.read().decode('utf-8')
+        initial=json.dumps({'revision':snapshot['revision'],'board':json.loads(snapshot['body'])},
+                           ensure_ascii=True,separators=(',',':')).replace('<',r'\u003c')
+        return page(html.replace('__MX_STORE__',scope(uid)).replace('__MX_INITIAL__',initial))
 
     @app.route('/table/login',methods=['GET','POST'])
     def table_login():
         if request.method=='GET':
             return page(_LOGIN_HTML)
-        if (not _valid_origin(public_origin()) or request.headers.get('Origin')!=public_origin()
-                or request.mimetype!='application/json' or (request.content_length or 0)>4096):
-            return '',403
-        data = request.get_json(silent=True)
+        if not origin_ok() or (request.content_length or 0)>4096:
+            return api(403)
+        data=request.get_json(silent=True)
         if not isinstance(data,dict):
-            return '',400
+            return api(400)
         with closing(get_db()) as db,db:
             db.execute('BEGIN IMMEDIATE')
-            uid = lookup(db,data.get('key'),'mx-login')
+            uid=lookup(db,data.get('key'),'mx-login')
             if not uid:
-                return '',401
-            db.execute("DELETE FROM history_access WHERE uid=? AND (purpose='mx-login' OR purpose LIKE 'mx-session:%')",(uid,))
-            token = issue(db,uid,session_kind,43200)
-        response = jsonify(ok=True)
-        response.headers['Cache-Control']='no-store'
-        response.set_cookie(cookie_name,token,httponly=True,secure=public_origin().startswith('https://'),
-                            max_age=43200,path='/table',samesite='Strict')
-        return response
-
-    @app.get('/table')
-    def table_workspace():
-        with closing(get_db()) as db:
-            uid = lookup(db,request.cookies.get(cookie_name),session_kind)
-        if not uid:
-            return page(_LOGIN_HTML)
-        with app.open_resource('table.html','rb') as source:
-            html=source.read().decode('utf-8')
-        return page(html.replace('__MX_STORE__',scope(uid)))
-
+                return api(401)
+            db.execute("DELETE FROM history_access WHERE uid=? AND purpose='mx-login'",(uid,))
+            token=issue(db,uid,'mx-session:device:'+secrets.token_hex(12),_DEVICE_SECONDS)
+        result=api()
+        result.set_cookie(_COOKIE,token,httponly=True,secure=request.headers['Origin'].startswith('https://'),
+                          max_age=_DEVICE_SECONDS,path='/table',samesite='Strict')
+        return result
 
     @app.post('/table/feed')
-    def table_feed():
-        return match_table(internal=True)
-
-    @app.route('/match-table',methods=['POST','OPTIONS'],provide_automatic_options=False)
-    def match_table(internal=False):
-        origin = request.headers.get('Origin','')
-        allowed = os.environ.get('MATCH_WEB_ORIGIN','').strip().rstrip('/')
-        if internal:
-            allowed = public_origin()
-        if not _valid_origin(origin) or (allowed and allowed != origin):
-            return '',403
-
-        def respond(status=200,**body):
-            res = jsonify(body)
-            res.status_code = status
-            res.headers.update({'Cache-Control':'no-store','Vary':'Origin',
-                                'Access-Control-Allow-Origin':origin,
-                                'Access-Control-Allow-Methods':'POST, OPTIONS',
-                                'Access-Control-Allow-Headers':'Authorization, Content-Type',
-                                'Access-Control-Max-Age':'600'})
-            return res
-
-        if request.method=='OPTIONS':
-            return respond(204)
-        if request.mimetype!='application/json' or (request.content_length or 0)>8192:
-            return respond(400)
-        auth = request.headers.get('Authorization','')
-        if internal:
-            key = request.cookies.get(cookie_name)
-        else:
-            if not auth.startswith('Bearer '):
-                return respond(401)
-            key = auth[7:]
-        data = request.get_json(silent=True)
+    def shared_feed():
+        if not origin_ok():
+            return api(403)
+        if (request.content_length or 0)>_BOARD_LIMIT:
+            return api(413)
+        data=request.get_json(silent=True)
         if not isinstance(data,dict):
-            return respond(400)
-        action = data.get('action')
-        if action not in ('connect','read','disconnect','choose'):
-            return respond(400)
+            return api(400)
+        action=data.get('action')
+        if action not in ('read','save','choose','disconnect'):
+            return api(400)
         with closing(get_db()) as db,db:
-            if internal and action=='connect':
-                return respond(400)
-            purpose = session_kind if internal else 'mx-session:'+origin
-            if action=='connect':
-                db.execute('BEGIN IMMEDIATE')
-                uid = lookup(db,key,'mx-login')
-                if not uid:
-                    return respond(401)
-                db.execute("DELETE FROM history_access WHERE uid=? AND purpose='mx-login'",(uid,))
-                db.execute("DELETE FROM history_access WHERE uid=? AND purpose LIKE 'mx-session:%'",(uid,))
-                return respond(token=issue(db,uid,purpose,43200))
-            ack = data.get('ack',[])
-            if not isinstance(ack,list) or len(ack)>50 or not all(type(i) is int and 0<i<2**63 for i in ack):
-                return respond(400)
-            if ack or action in ('disconnect','choose'):
-                db.execute('BEGIN IMMEDIATE')
-            uid = lookup(db,key,purpose)
-            if not uid or (internal and request.headers.get('X-Table-Scope')!=scope(uid)):
-                return respond(401)
+            uid=session_uid(db)
+            if not uid or request.headers.get('X-Table-Scope')!=scope(uid):
+                return api(401)
             if action=='disconnect':
-                db.execute("DELETE FROM history_access WHERE uid=? AND purpose=?",(uid,purpose))
-                response = respond()
-                if internal:
-                    response.delete_cookie(cookie_name,path='/table')
-                return response
+                digest=hashlib.sha256(request.cookies[_COOKIE].encode()).hexdigest()
+                db.execute("DELETE FROM history_access WHERE digest=? AND uid=?",(digest,uid))
+                result=api()
+                result.delete_cookie(_COOKIE,path='/table')
+                return result
             if action=='choose':
-                event, name = data.get('id'), data.get('camp')
+                event,name=data.get('id'),data.get('camp')
                 if not isinstance(event,str) or not isinstance(name,str):
-                    return respond(400)
-                found = db.execute("SELECT payload FROM mx_review WHERE owner=? AND event=?",(uid,event)).fetchone()
+                    return api(400)
+                db.execute('BEGIN IMMEDIATE')
+                found=db.execute('SELECT owner,payload FROM mx_review WHERE event=?',(event,)).fetchone()
                 if not found:
-                    return respond(404)
-                row = json.loads(found[0])
+                    return api(409)
+                row=json.loads(found['payload'])
                 if name not in row.pop('choices'):
-                    return respond(400)
+                    return api(400)
                 row.update(camp=name,price=row.pop('play')+' '+name)
-                db.execute("INSERT INTO mx_queue(owner,event,payload) VALUES(?,?,?)",
-                           (uid,event,json.dumps(row,ensure_ascii=False)))
-                db.execute("DELETE FROM mx_review WHERE owner=? AND event=?",(uid,event))
-                return respond()
-            if ack:
-                db.executemany('DELETE FROM mx_queue WHERE owner=? AND seq=?',[(uid,i) for i in ack])
-            rows = db.execute('SELECT * FROM mx_queue WHERE owner=? ORDER BY seq LIMIT 50',(uid,)).fetchall()
-            count = db.execute('SELECT COUNT(*) FROM mx_rooms WHERE owner=?',(uid,)).fetchone()[0]
-            waiting = db.execute('SELECT event,payload FROM mx_review WHERE owner=? ORDER BY rowid LIMIT 1',
-                                 (uid,)).fetchone()
-            review = dict(id=waiting[0],**json.loads(waiting[1])) if waiting else None
-            return respond(rooms=count,review=review,rows=[dict(seq=r['seq'],id=r['event'],**json.loads(r['payload'])) for r in rows])
-
+                db.execute('INSERT INTO mx_queue(owner,event,payload) VALUES(?,?,?)',
+                           (found['owner'],event,json.dumps(row,ensure_ascii=False)))
+                db.execute('DELETE FROM mx_review WHERE event=?',(event,))
+                _collect_pairs(db)
+                return api()
+            rev=data.get('revision',-1)
+            if type(rev) is not int:
+                return api(400)
+            if action=='save':
+                try:
+                    _validate_board(data['board'])
+                except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
+                    return api(422)
+            if action=='save' or db.execute('SELECT 1 FROM mx_queue LIMIT 1').fetchone():
+                db.execute('BEGIN IMMEDIATE')
+                _collect_pairs(db)
+            else:
+                db.execute('BEGIN')
+            actual=db.execute('SELECT revision FROM mx_board WHERE singleton=1').fetchone()[0]
+            result={'revision':actual}
+            if actual!=rev:
+                result['board']=json.loads(_board_row(db)['body'])
+            elif action=='save':
+                _save_board(db,data['board'])
+                result.update(revision=actual+1,saved=True)
+            row=db.execute('SELECT event,payload FROM mx_review ORDER BY rowid LIMIT 1').fetchone()
+            result['review']=dict(id=row[0],**json.loads(row[1])) if row else None
+            result['rooms']=db.execute('SELECT count(*) FROM mx_rooms').fetchone()[0]
+            return api(409 if action=='save' and actual!=rev else 200,**result)
