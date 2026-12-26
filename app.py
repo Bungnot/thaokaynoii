@@ -48,11 +48,7 @@ ACCOUNT_BANK = os.getenv("TARGET_ACCOUNT_BANK", "").strip()
 ACCOUNT_BANK_SHORT = os.getenv("TARGET_ACCOUNT_BANK_SHORT", "").strip()
 ACCOUNT_NAME = os.getenv("TARGET_ACCOUNT_NAME", "").strip()
 
-# Maximum image size supported by EasySlip V2 = 4 MB
-MAX_IMAGE_BYTES = 4 * 1024 * 1024
-
-# กันลูกค้าส่งหลายรูปติดกันในแชท 1-1 แล้วกินโควต้า EasySlip หลายครั้ง
-# จะตรวจเฉพาะรูปแรกในช่วงเวลานี้ รูปถัดไปจะแจ้งให้ส่งใหม่และไม่เรียก EasySlip
+# Limit repeated slip verification only after detecting a bank slip QR locally.
 try:
     PRIVATE_IMAGE_BURST_SECONDS = max(1.0, float(os.getenv("PRIVATE_IMAGE_BURST_SECONDS", "10")))
 except (TypeError, ValueError):
@@ -118,8 +114,8 @@ _PRIVATE_IMAGE_LAST_ACCEPTED = {}  # dict[user_id] = monotonic timestamp
 
 def _claim_private_image_slot(user_id: str) -> bool:
     """
-    True  = รูปแรกของชุด ส่งเข้าตรวจได้
-    False = รูปถัดไปที่ส่งติดกัน ให้แจ้งว่ายังไม่ได้ตรวจและไม่เรียก EasySlip
+    True  = สลิปแรกของชุด ส่งเข้าตรวจได้
+    False = สลิปถัดไปที่ส่งติดกัน ให้แจ้งว่ายังไม่ได้ตรวจและไม่เรียก EasySlip
     """
     uid = str(user_id or "").strip()
     if not uid:
@@ -803,19 +799,35 @@ class SlipInputError(ValueError):
     """Cannot choose one valid input for verification."""
 
 
+def _is_slip_qr(value: str) -> bool:
+    """Recognize bank mini-QRs only. Account, amount and duplicates still require EasySlip."""
+    # https://developer.scb.co.th/assets/documents/documentation/qr-payment/extracting-data-from-mini-qr.pdf
+    if not re.fullmatch(r"00[0-9]{2}[!-~]{10,124}", value):
+        return False
+    end = 4 + int(value[2:4])
+    body, tail = value[4:end], value[end:]
+    if len(value) < end:
+        return False
+    # API 000001 + sending bank + transfer reference. Never accept a payment QR
+    # just because its first two digits also happen to be 00.
+    match = re.fullmatch(r"00060000010103[0-9]{3}02([0-9]{2})(.+)", body)
+    if not match and re.fullmatch(r"5102TH910[1-4][a-fA-F0-9]{1,4}", tail):
+        # Legacy mini-QRs carry just the transaction reference in tag 00.
+        match = re.fullmatch(r"02([0-9]{2})(.+)", body)
+    return bool(match and int(match[1]) == len(match[2]))
+
+
 def _read_slip_qr(image) -> str | None:
     """Decode locally. A QR is only an input to the bank API, never proof of payment."""
     def scan(frame, **kwargs):
         hits = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode, **kwargs)
         values = {hit.text.strip() for hit in hits if hit.valid}
+        candidates = {value for value in values if _is_slip_qr(value)}
+        if not candidates:
+            return None
         if len(values) > 1:
             raise SlipInputError("multiple_qr")
-        if values:
-            value = values.pop()
-            # Do not send unrelated QR content (links, contacts, etc.) as a bank payload.
-            if re.fullmatch(r"00[a-zA-Z0-9]{10,126}", value):
-                return value
-        return None
+        return candidates.pop()
 
     gray = image.convert("L")
     value = scan(gray)
@@ -828,52 +840,28 @@ def _read_slip_qr(image) -> str | None:
     return scan(gray, try_downscale=False, binarizer=zxingcpp.Binarizer.GlobalHistogram)
 
 
-def _slip_input(image_bytes: bytes):
-    """Return a single API input. No files, QR values or personal names are logged."""
-    mime_types = {"JPEG": "image/jpeg", "PNG": "image/png", "GIF": "image/gif", "WEBP": "image/webp"}
+def _slip_input(image_bytes: bytes) -> str | None:
+    """Fail closed: never upload an unrelated photo or undecodable image."""
     try:
         with Image.open(BytesIO(image_bytes)) as image:
-            if image.width * image.height > 16_000_000:
-                raise SlipInputError("image_size_too_large")
-            if getattr(image, "is_animated", False):
-                raise SlipInputError("invalid_image")
-            try:
-                payload = _read_slip_qr(image)
-            except RuntimeError:
-                print("[EasySlip] local QR decoder unavailable, using image")
-                payload = None
-            if payload:
-                return payload, None
-            if image.format in mime_types and len(image_bytes) <= MAX_IMAGE_BYTES:
-                return None, ("slip." + image.format.lower(), image_bytes, mime_types[image.format])
-            # For a large image or another readable format, fit the upload limit.
-            image.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
-            out = BytesIO()
-            image.convert("RGB").save(out, format="JPEG", quality=92)
-            if out.tell() > MAX_IMAGE_BYTES:
-                raise SlipInputError("image_size_too_large")
-            return None, ("slip.jpg", out.getvalue(), "image/jpeg")
+            if image.width * image.height > 16_000_000 or getattr(image, "is_animated", False):
+                return None
+            return _read_slip_qr(image)
     except SlipInputError:
         raise
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-        raise SlipInputError("invalid_image") from exc
+    except (OSError, ValueError, RuntimeError, SyntaxError, Image.DecompressionBombError):
+        return None
 
 
-def verify_with_easyslip(image_bytes: bytes) -> dict:
-    payload, upload = _slip_input(image_bytes)
-    # One verification per submission. Both modes must check the recipient and duplicates.
-    options = {"matchAccount": True, "checkDuplicate": True, "remark": "LINE BOT เถ้าแก่น้อย"}
-    if payload:
-        mode = "payload"
-        params = {"json": {**options, "payload": payload}}
-    else:
-        mode = "image"
-        params = {"files": {"image": upload}, "data": {
-            "matchAccount": "true", "checkDuplicate": "true", "remark": options["remark"],
-        }}
+def verify_with_easyslip(payload: str) -> dict:
+    if not _is_slip_qr(payload):
+        raise SlipInputError("qrcode_not_found")
     resp = requests.post(
         EASYSLIP_VERIFY_URL, headers={"Authorization": f"Bearer {EASYSLIP_API_KEY}"},
-        timeout=(5, 22), **params,
+        timeout=(5, 22), json={
+            "payload": payload, "matchAccount": True, "checkDuplicate": True,
+            "remark": "LINE BOT เถ้าแก่น้อย",
+        },
     )
     try:
         result = resp.json()
@@ -884,7 +872,7 @@ def verify_with_easyslip(image_bytes: bytes) -> dict:
     if not 200 <= resp.status_code < 300:
         result["success"] = False
     result["_http_status"] = resp.status_code
-    result["_mode"] = mode
+    result["_mode"] = "payload"
     return result
 
 
@@ -2789,16 +2777,22 @@ def _verified_slip_message(result: dict, job=None) -> dict:
     return message
 
 
-def _begin_slip_job(key):
+def _begin_slip_job(key, *, reserve=True):
     """Reserve an event. A redelivery can reuse the card, never rerun verification."""
     now = int(time.time())
     with closing(get_db()) as db, db:
+        # Reuse previous receipts before downloading. No job or review entry for
+        # an unrelated picture. The second call reserves a verified candidate atomically.
+        if not reserve and not db.execute("SELECT 1 FROM slip_jobs WHERE event_id=?", (key,)).fetchone():
+            return "scan", None
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM slip_jobs WHERE state='sent' AND updated<?", (now - 30*86400,))
         db.execute("UPDATE slip_jobs SET response=NULL, state='failed' WHERE response IS NOT NULL AND updated<?",
                    (now - 86400,))
         row = db.execute("SELECT state,updated,response FROM slip_jobs WHERE event_id=?", (key,)).fetchone()
         if row is None:
+            if not reserve:
+                return "scan", None
             db.execute("INSERT INTO slip_jobs(event_id,day,state,updated) VALUES(?,?,'checking',?)",
                        (key, datetime.now(THAI_TZ).date().isoformat(), now))
             return "new", None
@@ -2861,37 +2855,46 @@ def handle_image(event: dict):
     if not user_id or not message_id:
         return True
     key = str(event.get("webhookEventId") or "image:" + message_id)
-    mode, saved = _begin_slip_job(key)
+    mode, saved = _begin_slip_job(key, reserve=False)
+    input_error = None
+    payload = None
+    if mode == "scan":
+        try:
+            payload = _slip_input(download_line_image(message_id))
+        except requests.RequestException as exc:
+            # Unknown photo: allow LINE redelivery without issuing a slip warning.
+            print("[LINE] image download error:", type(exc).__name__)
+            return False
+        except SlipInputError as exc:
+            # At least one actual mini-QR among several codes. Do not pick a payment.
+            input_error = str(exc)
+        if not payload and not input_error:
+            return True
+        mode, saved = _begin_slip_job(key)
     if mode == "resume":
         return _send_receipt(key, reply_token, saved, resume=True)
     if mode != "new":
         return mode == "done"
     ref = None
-    if not EASYSLIP_API_KEY:
+    if input_error:
+        message = error_flex(input_error)
+    elif not EASYSLIP_API_KEY:
         message = error_flex("unauthorized")
     elif not _claim_private_image_slot(user_id):
         delay = math.ceil(PRIVATE_IMAGE_BURST_SECONDS)
         message = text_message(f"ยังไม่ได้ตรวจรูปนี้ กรุณารอ {delay} วินาทีแล้วส่งอีกครั้งหากเป็นคนละรายการ ไม่ต้องโอนซ้ำ")
     else:
         try:
-            image_bytes = download_line_image(message_id)
+            result = verify_with_easyslip(payload)
         except requests.RequestException as exc:
-            print("[LINE] image download error:", type(exc).__name__)
-            message = error_flex("image_download_error")
+            print("[EasySlip] request error:", type(exc).__name__)
+            message = error_flex("easyslip_unavailable")
         else:
-            try:
-                result = verify_with_easyslip(image_bytes)
-            except SlipInputError as exc:
-                message = error_flex(str(exc))
-            except requests.RequestException as exc:
-                print("[EasySlip] request error:", type(exc).__name__)
-                message = error_flex("easyslip_unavailable")
-            else:
-                message = _verified_slip_message(result, job=key)
-                data = result.get("data")
-                raw = data.get("rawSlip") if isinstance(data, dict) else None
-                if isinstance(raw, dict) and isinstance(raw.get("transRef"), str):
-                    ref = raw["transRef"].strip()
+            message = _verified_slip_message(result, job=key)
+            data = result.get("data")
+            raw = data.get("rawSlip") if isinstance(data, dict) else None
+            if isinstance(raw, dict) and isinstance(raw.get("transRef"), str):
+                ref = raw["transRef"].strip()
     return _send_receipt(key, reply_token, message, ref=ref)
 
 

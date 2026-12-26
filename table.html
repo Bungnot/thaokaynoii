@@ -375,6 +375,16 @@ body:has(dialog[open]){overflow:hidden}
 #review select{flex-basis:125px}.sheet-main .sub{overflow-wrap:anywhere}
 @media(max-width:369px){.players .listline{gap:7px}.players .value{font-size:16px}.players .badge{width:32px;height:32px}.players b{font-size:15px}}
 
+
+#profit .cap .reset-profit{position:relative;width:auto;height:31px;color:white;border:1px solid #ffffff64;background:#38249399;backdrop-filter:blur(5px);font-size:12px;font-weight:640;border-radius:18px;padding:0 10px;gap:4px;white-space:nowrap}
+#profit .cap .reset-profit::after{content:"";position:absolute;inset:-5px 0}
+#profit .cap .reset-profit:disabled{opacity:.7;cursor:default}
+#profit .cap .reset-profit:not(:disabled):hover{background:#342481}
+.prior-profit{color:var(--sub)}.prior-profit small{display:block;font-size:11px;font-weight:600}
+@media(max-width:369px){#profit .cap .reset-profit{padding:0 8px;height:28px}}
+@media(min-width:850px){#profit .cap .reset-profit{height:34px;font-size:13px}}
+
+#toast,.net{overflow-wrap:anywhere}#payoutText{user-select:text;-webkit-user-select:text;font-size:18px;font-weight:700;line-height:1.55}.who .net{font-size:13px;margin-top:2px}
 </style></head>
 <body>
 <header id="mast"><div class="limit toolbar">
@@ -792,10 +802,12 @@ function report(flag,text){
     $('status').dataset.flag=flag;
     $('status').querySelector('span').textContent=text;
 }
+// Preserve each original close and its profit. Only the running total starts over.
+const profitTotal=()=>mxCurrent.history.reduce((n,t)=>t.profitCleared===1?n:n+t.profit,0);
 function hero(){
-    const sum=mxCurrent.history.reduce((n,t)=>n+t.profit,0);
+    const sum=profitTotal();
     const val=sum.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}).split('.');
-    $('profit').innerHTML=`<div class="cap">กำไรสะสม${ib('eye',hidden?'แสดงยอด':'ซ่อนยอด',hidden?'hidden':'eye')}</div>
+    $('profit').innerHTML=`<div class="cap">กำไรสะสม${ib('eye',hidden?'แสดงยอด':'ซ่อนยอด',hidden?'hidden':'eye')}${btn('resetProfit',ic('reset',15)+'ล้างกำไร','reset-profit','',sum>0?'':'disabled')}</div>
     <div class="amount ${val[0].length>7?'big':''}">${hidden?'฿ •••••':`฿${val[0]}<span>.${val[1]}</span>`}</div>
     ${btn('totals',ic('chart',16)+'ยอดเล่น Real-time'+ic('right',14),'link')}
     <div class="hero-detail"><div><small>ค่ายที่เปิดอยู่</small><strong>${mxCurrent.tables.length}</strong></div><div><small>แผลทั้งหมด</small><strong>${num(allRows().length)}</strong></div></div>`;
@@ -823,10 +835,16 @@ function renderTotals(){
         <strong class="value purple">${money(p.sum)}</strong>${ic('right',16)}</button>`).join('')}</div>`;
     if(!results.length)$('list').innerHTML=blank('users',query?'ไม่พบสมาชิก':'ยังไม่มียอดเล่น',query?'ลองชื่ออื่น':'ยอดจากทุกค่ายที่เปิดอยู่จะแสดงที่นี่');
 }
+function payout(r,side){
+    const n=amount(r);
+    if(!['C','H'].includes(r[3])||!Number.isSafeInteger(n)||n<=0)return null;
+    const won=r[3]===(side===0?'C':'H');
+    return {sign:won?'+':'-',value:won?Math.floor(n*.9):n};
+}
 function person(r,side){
-    const marked=!!r[side?5:4],win=side===0?'C':'H',name=r[side]||'ยังไม่มีชื่อ';
-    return `<div class="who ${side?'end':''}"><button data-act="mark" data-side="${side}" class="mark" aria-label="${marked?'ยกเลิกการติ๊ก':'ติ๊กชื่อ'} ${esc(name)}" aria-pressed="${marked}"><span class="tick">${marked?ic('check',15):''}</span></button>
-    <button data-act="row" class="person" title="${esc(name)}"><span class="cut ${marked?'marked':''}">${esc(name)}</span>${net&&r[3]?`<span class="net ${win===r[3]?'green':'red'}">${num(win===r[3]?Math.floor(amount(r)*.9):amount(r))}</span>`:''}</button></div>`;
+    const marked=!!r[side?5:4],result=payout(r,side),name=r[side]||'ยังไม่มีชื่อ';
+    return `<div class="who ${side?'end':''}"><button data-act="mark" data-side="${side}" class="mark" aria-label="${marked?'ยกเลิกการติ๊ก':result?'ติ๊กและคัดลอกยอดของ':'ต้องสรุปผลก่อนติ๊กชื่อ'} ${esc(name)}" aria-pressed="${marked}"><span class="tick">${marked?ic('check',15):''}</span></button>
+    <button data-act="row" class="person" title="${esc(name)}"><span class="cut ${marked?'marked':''}">${esc(name)}</span>${net&&result?`<span class="net ${result.sign==='+'?'green':'red'}">${result.sign}${num(result.value)}</span>`:''}</button></div>`;
 }
 function pair(r,t){
     const label=r[1].trim(), value=amount(r);
@@ -986,6 +1004,7 @@ function rowForm(t,r){
         if(!row.slice(0,3).every(valid))return fail('กรุณากรอกชื่อและราคาให้ครบ');
         if(!playerKey(row[0])||!playerKey(row[2])||playerKey(row[0])===playerKey(row[2]))return fail('คนไล่และคนยั้งต้องเป็นคนละชื่อ');
         if(/\d[.,]\d|^-\s*\d/.test(row[1])||!Number.isSafeInteger(amount(row))||!amount(row))return fail('ใส่ราคาที่นับได้ เช่น ชล 500');
+        if(r&&r[3]&&(amount(row)!==amount(r)||row[0]!==r[0]||row[2]!==r[2]))row[4]=row[5]=0;
         update(b=>{const target=b.tables.find(a=>a.id===t.id);if(r)target.rows[target.rows.findIndex(x=>x[7]===row[7])]=row;else target.rows.push(row);});
     };
 }
@@ -995,7 +1014,7 @@ function resultSheet(t){
     <div class="stack">
     <div class="mini-stats"><div><span class="sub">ยอดเล่น ${t.rows.length} แผล</span><strong>${money(total(t))}</strong></div><div><span class="sub">กำไร 10%</span><strong class="green">${money(fee(t))}</strong></div></div>
     <div class="rowbtns">${btn('win','คนไล่ชนะ','positive','trophy',at)}${btn('lose','คนยั้งชนะ','danger','trophy',at)}</div>
-    <div class="choice-hint">เลือกฝ่ายที่ชนะเพื่อแสดงยอดสุทธิในตาราง เมื่อตรวจครบแล้วจึงปิดยอด</div>
+    <div class="choice-hint">เลือกฝ่ายชนะ แล้วติ๊กชื่อผู้เล่นเพื่อคัดลอกยอดของแผลนั้น เมื่อครบทุกคนจึงปิดยอด</div>
     ${btn('closeCamp','ปิดยอดค่าย','action full','check',at)}${btn('draw','ปิดแบบจาว · ไม่คิดกำไร','neutral full','',at)}</div>`,{watch:t});
 }
 function closeCamp(t,draw){
@@ -1025,12 +1044,12 @@ function restore(){
 }
 function renderHistory(match){
     const list=mxCurrent.history.slice().reverse().filter(match);
-    $('list').innerHTML=`<div class="card pad"><div class="summary-line"><div><div class="sub">กำไรสะสม</div><b class="large purple">${hidden?'••••':money(mxCurrent.history.reduce((a,t)=>a+t.profit,0))}</b></div>${btn('fees','สรุปคนเสีย %','quiet','coin')}</div></div>`+
-        (list.length?`<div class="card listbox">${list.map((t,i)=>`<button class="listline" data-act="historyItem" ${idAttr(t.id)}>${badge(i,'history')}<span class="grow"><b class="cut">${esc(t.title)}</b><span class="sub">${thDate(t.closedAtISO)} · ${t.rows.length} แผล</span></span><span class="value green">${hidden?'••••':money(t.profit)}</span>${ic('right',16)}</button>`).join('')}</div>`:blank('history','ไม่มีประวัติในรายการนี้'));
+    $('list').innerHTML=`<div class="card pad"><div class="summary-line"><div><div class="sub">กำไรสะสม</div><b class="large purple">${hidden?'••••':money(profitTotal())}</b></div>${btn('fees','สรุปคนเสีย %','quiet','coin')}</div></div>`+
+        (list.length?`<div class="card listbox">${list.map((t,i)=>`<button class="listline" data-act="historyItem" ${idAttr(t.id)}>${badge(i,'history')}<span class="grow"><b class="cut">${esc(t.title)}</b><span class="sub">${thDate(t.closedAtISO)} · ${t.rows.length} แผล</span></span><span class="value ${t.profitCleared===1?'prior-profit':'green'}">${hidden?'••••':money(t.profit)}${t.profitCleared===1?'<small>รอบก่อน</small>':''}</span>${ic('right',16)}</button>`).join('')}</div>`:blank('history','ไม่มีประวัติในรายการนี้'));
 }
 function historyItem(id){
     const h=mxCurrent.history.find(x=>x.id===id);if(!h)return;
-    sheet(h.title,`<div class="sub">${thDate(h.closedAtISO)} · ${h.rows.length} แผล · กำไร ${money(h.profit)}</div>
+    sheet(h.title,`<div class="sub">${thDate(h.closedAtISO)} · ${h.rows.length} แผล · กำไร ${hidden?'••••':money(h.profit)}</div>${h.profitCleared===1?'<p class="sub">ยอดรอบก่อน เก็บไว้ในประวัติและแยกจากกำไรสะสมปัจจุบัน</p>':''}
     ${h.rows.map((r,i)=>`<div class="sheet-row"><div class="between"><span class="wrap">${esc(r[0])} · ${esc(r[2])}</span>${ib('captureOne','คัดลอกรูปแผล','camera','',idAttr(id)+' data-index="'+i+'"')}</div><div class="sub wrap">${esc(r[1])} ${r[3]?'· '+(r[3]==='C'?'คนไล่ชนะ':'คนยั้งชนะ'):''}</div></div>`).join('')}
     <div class="gap-top stack">${btn('capture','คัดลอกทั้งตาราง','quiet','camera',idAttr(id))}
     ${mxCurrent.history.at(-1)?.id===id?btn('restore','กู้คืนค่ายนี้','outline','reset'):''}</div>`);
@@ -1175,10 +1194,69 @@ function timerForm(t){
         dismiss();renderTimers();
     };
 }
-function mark(t,r,i){
-    if(!t||!r)return;
+// Invoke clipboard access directly from the local tap or keyboard gesture.
+// Re-rendering a mark received from another admin must never copy anything.
+async function copyPayout(text){
+    try{
+        await navigator.clipboard.writeText(text);
+        return true;
+    }catch{
+        // Some embedded browsers only expose the selection-based copy command.
+        const field=document.createElement('textarea');
+        field.readOnly=true;field.value=text;
+        field.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px;pointer-events:none';
+        document.body.appendChild(field);
+        try{
+            field.focus({preventScroll:true});field.select();field.setSelectionRange(0,text.length);
+            return !!document.execCommand('copy');
+        }catch{return false;}
+        finally{field.remove();}
+    }
+}
+let copying=false;
+async function mark(t,r,i){
+    if(!t||!r||copying)return;
     const col=i===0?4:5;
-    update(b=>{b.tables.find(x=>x.id===t.id).rows.find(a=>a[7]===r[7])[col]=+!r[col]},'',false);
+    const setMark=(value,msg)=>update(b=>{
+        b.tables.find(x=>x.id===t.id).rows.find(a=>a[7]===r[7])[col]=value;
+    },msg,false);
+    if(r[col])return setMark(0,'ยกเลิกการติ๊กแล้ว');
+    if(!r[3])return toast('กดสรุปผลแล้วเลือกฝ่ายชนะก่อนติ๊กชื่อ');
+    const result=payout(r,i);
+    if(!result||!r[i].trim()||!t.title.trim())return toast('กรุณาตรวจชื่อค่าย ชื่อผู้เล่น และราคา');
+    const title=t.title,player=r[i],outcome=r[3],price=amount(r);
+    const text=`${title}\n\n${result.sign}${num(result.value)}`;
+    const current=()=>{
+        const camp=findTable(t.id),row=camp?.rows.find(a=>a[7]===r[7]);
+        return camp?.title===title&&row&&row[3]===outcome&&row[i]===player&&amount(row)===price;
+    };
+    copying=true;
+    let copied;
+    try{copied=await copyPayout(text);}finally{copying=false;}
+    if(!current())return toast('รายการเปลี่ยนแล้ว กรุณาตรวจและคัดลอกใหม่');
+    if(copied)return setMark(1,'คัดลอกแล้ว  '+text);
+    if($('sheet').open)return fail('คัดลอกไม่ได้ กรุณาติ๊กชื่ออีกครั้ง');
+    sheet('คัดลอกยอดด้วยตนเอง',`<div class="stack">
+        <p class="sub">เบราว์เซอร์ไม่อนุญาตให้คัดลอกอัตโนมัติ แตะข้อความค้างไว้แล้วเลือกคัดลอก</p>
+        <textarea id="payoutText" readonly aria-label="ยอดของแผลนี้" rows="4">${esc(text)}</textarea>
+        ${btn('ok','คัดลอกแล้ว ติ๊กชื่อ','action','check')}</div>`,{
+        watch:findTable(t.id),fn:()=>{
+            if(!current())return fail('รายการเปลี่ยนแล้ว กรุณาตรวจยอดใหม่');
+            dismiss();setMark(1,'ติ๊กชื่อแล้ว');
+        }
+    });
+    $('payoutText').select();
+}
+function resetProfit(){
+    const before=mxCurrent.history, sum=profitTotal();
+    if(sum<=0)return;
+    const from=hidden?'':`จาก <b>${money(sum)}</b> `;
+    const scope=demo?'ในหน้าตัวอย่างนี้':'ในตารางร่วมของแอดมินทุกเครื่อง';
+    confirmBox('ล้างกำไรสะสม',`เริ่มนับกำไรใหม่${from}ที่ <b>฿0.00</b> ${scope}
+        <p class="sub gap-top">ตารางที่เปิดอยู่ ยอดเล่น ประวัติปิดยอด และสรุปคนเสีย % จะยังอยู่ครบ</p>`,'ยืนยันล้างกำไร',()=>{
+        if(!mxEqual(before,mxCurrent.history))return fail('ประวัติปิดยอดเปลี่ยนแล้ว กรุณาปิดหน้าต่างและตรวจยอดอีกครั้ง');
+        update(b=>{for(const h of b.history)h.profitCleared=1;},'เริ่มนับกำไรใหม่แล้ว');
+    },true);
 }
 function confirmReset(feesOnly){
     const before=mxCurrent;
@@ -1225,7 +1303,7 @@ document.addEventListener('keydown',e=>{
     if($('sheet').open||e.target.matches('input,textarea,select')||e.altKey||e.ctrlKey||e.metaKey||e.repeat)return;
     if(view==='tables'&&keyboard&&['KeyQ','KeyE'].includes(e.code)){
         const t=findTable(keyboard),i=e.code==='KeyQ'?0:2;
-        const r=t?.rows.find(r=>!r[i?5:4]);
+        const r=t?.rows.find(r=>!r[i?5:4]&&r[3])||t?.rows.find(r=>!r[i?5:4]);
         if(r)mark(t,r,i);
     }
 });
@@ -1260,7 +1338,12 @@ document.addEventListener('click',async e=>{
         case 'mark':mark(t,r,Number(el.dataset.side));break;
         case 'deleteRow':confirmBox('ลบแผลนี้',esc(r[0])+' · '+esc(r[1])+' · '+esc(r[2]),'ลบแผล',()=>edit(a=>a.rows=a.rows.filter(z=>z[7]!==rid)),true,t);break;
         case 'result':resultSheet(t);break;
-        case 'win':case 'lose':case 'resetResult':edit(a=>a.rows.forEach(z=>z[3]=act==='win'?'C':act==='lose'?'H':''));break;
+        case 'win':case 'lose':case 'resetResult':{
+            const outcome=act==='win'?'C':act==='lose'?'H':'';
+            edit(a=>a.rows.forEach(z=>{
+                if(z[3]!==outcome){z[3]=outcome;z[4]=z[5]=0;}
+            }));break;
+        }
         case 'closeCamp':case 'draw':closeCamp(t,act==='draw');break;
         case 'keys':keyboard=keyboard===id?'':id;dismiss();renderList();toast(keyboard?'Q ติ๊กคนไล่ · E ติ๊กคนยั้ง':'ปิดคีย์ลัดแล้ว');break;
         case 'sortC':case 'sortH':{
@@ -1271,6 +1354,7 @@ document.addEventListener('click',async e=>{
         case 'historyItem':historyItem(id);break;
         case 'restore':if(mxCurrent.history.length)restore();else toast('ยังไม่มีค่ายที่ปิดยอด');break;
         case 'fees':fees();break;
+        case 'resetProfit':resetProfit();break;
         case 'clearFees':case 'clear':confirmReset(act==='clearFees');break;
         case 'newTimer':case 'timerRename':timerForm(tm);break;
         case 'timerStart':
@@ -1289,7 +1373,7 @@ document.addEventListener('click',async e=>{
             sheet('ส่งข้อความทาง LINE',`<form id="form" class="stack"><label>ข้อความ<textarea id="msg" rows="4" maxlength="1500" required></textarea></label><button class="action">ไปเลือกผู้รับใน LINE</button></form>`);
             $('form').onsubmit=ev=>{ev.preventDefault();if(demo)return fail('หน้าตัวอย่างไม่ได้เชื่อมต่อ LINE');window.open('https://line.me/R/msg/text/?'+encodeURIComponent($('msg').value),'_blank','noopener,noreferrer');};
             break;
-        case 'help':sheet('วิธีใช้งาน',`<div class="stack"><b>รับคู่จาก LINE</b><p>บอทอ่านรายชื่อค่ายจากประกาศล่าสุดของแอดมินแต่ละกลุ่ม เมื่อยืนยันคู่แล้วจึงเพิ่มแผลลงค่ายที่ตรงกัน ถ้าชื่อกำกวมให้เลือกค่ายในเว็บ</p><b>ตรวจยอดสมาชิก</b><p>กดยอดเล่น Real-time เพื่อดูยอดต่อคนรวมทุกค่ายที่เปิดอยู่ แตะชื่อเพื่อดูยอดแยกค่าย ระบบรวมตามชื่อที่แสดง</p><b>จัดการตาราง</b><p>แตะชื่อผู้เล่นหรือราคาเพื่อดูชื่อเต็ม แก้ไข หรือลบแผล แตะเมนูสามจุดเพื่อจัดการค่าย</p></div>`);break;
+        case 'help':sheet('วิธีใช้งาน',`<div class="stack"><b>รับคู่จาก LINE</b><p>บอทอ่านรายชื่อค่ายจากประกาศล่าสุดของแอดมินแต่ละกลุ่ม เมื่อยืนยันคู่แล้วจึงเพิ่มแผลลงค่ายที่ตรงกัน ถ้าชื่อกำกวมให้เลือกค่ายในเว็บ</p><b>ตรวจยอดสมาชิก</b><p>กดยอดเล่น Real-time เพื่อดูยอดต่อคนรวมทุกค่ายที่เปิดอยู่ แตะชื่อเพื่อดูยอดแยกค่าย ระบบรวมตามชื่อที่แสดง</p><b>คัดลอกยอดรายแผล</b><p>กดสรุปผล เลือกฝ่ายชนะ แล้วติ๊กชื่อเพื่อคัดลอกชื่อค่ายและยอด ฝ่ายชนะได้ 90% ปัดเศษลง ฝ่ายแพ้เสียเต็มแผล เอาติ๊กออกแล้วติ๊กใหม่เพื่อคัดลอกซ้ำ</p><b>จัดการตาราง</b><p>แตะชื่อผู้เล่นหรือราคาเพื่อดูชื่อเต็ม แก้ไข หรือลบแผล แตะเมนูสามจุดเพื่อจัดการค่าย</p></div>`);break;
         case 'sync':syncSheet();break;
         case 'retry':dismiss();schedule(0);break;
         case 'choose':await choose();break;
