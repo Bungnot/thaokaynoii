@@ -2322,6 +2322,53 @@ def peh_flex_messages(event: dict, first_page=1) -> list:
 SLIP_SEND_URL = "https://page.line.me/812anmhp"
 
 
+# Match a complete request only. A bank name or a mention of an account in
+# an unrelated conversation, slip report or camp offer must not trigger a reply.
+_ACCOUNT_NOUN = r"(?:บช|บัญชี|บันชี|บัญชิ|บันชิ|บัญชี่|บันชี่|บัญชื|บันชื|บัญชี้|บชิ)"
+_ACCOUNT_ACTION = r"(?:ฝาก|โอน|เติม)(?:เงิน|ยอด)?"
+_ACCOUNT_TARGET = (
+    rf"(?:หมายเลข|เลข(?:ที่)?|ชื่อ|เบอร์)?{_ACCOUNT_NOUN}"
+    rf"(?:ธนาคาร|แบงก์|แบงค์)?(?:สำหรับ|ไว้|ที่ใช้|ที่ให้|ที่ต้อง|เพื่อ|รับ)?"
+    rf"(?:{_ACCOUNT_ACTION}|เงิน)?(?:ของ)?(?:แอดมิน|แอด|ร้าน|ทางร้าน|บอท)?"
+)
+_ACCOUNT_COMMAND = re.compile(
+    rf"(?:{_ACCOUNT_TARGET}(?:ไหน|อะไร|ใด|เท่าไหร่|เท่าไร|อยู่ไหน|อยู่ตรงไหน|อยู่ที่ไหน|อะไรบ้าง|ไหนบ้าง)?"
+    rf"|(?:เลข(?:ที่)?|เบอร์|ช่องทาง|ทาง|วิธี|รายละเอียด)(?:การ|สำหรับ|รับ)?{_ACCOUNT_ACTION}"
+    rf"|(?:จะ|ต้อง|อยาก|ต้องการ)?{_ACCOUNT_ACTION}(?:เข้า|ไป|ผ่าน|ให้|ที่|ทาง|ไปที่|เข้าที่)?"
+    rf"(?:{_ACCOUNT_NOUN}|ธนาคาร|แบงก์|แบงค์|เลข(?:ที่)?(?:{_ACCOUNT_NOUN})?|ช่องทาง|ทาง|ตรง)?"
+    r"(?:ไหน|ใด|อะไร|ใคร|ที่ไหน|ตรงไหน|ยังไง|อย่างไร|ยังงัย|ทางไหน|เท่าไหร่|เท่าไร)"
+    rf"|(?:จะ|อยาก|ต้องการ){_ACCOUNT_ACTION}(?:เข้า)?(?:เลข)?{_ACCOUNT_NOUN}"
+    r"|เลข(?:ที่)?(?:ธนาคาร|แบงก์|แบงค์)|bankaccount(?:number)?|accountnumber|bankdetails)"
+)
+_ACCOUNT_ENDING = re.compile(
+    r"(?:ครับผม|ค้าบผม|คับผม|ครับ|ค้าบ|ค๊าบ|คาบ|คับ|คั้บ|คร้าบ|คร๊าบ|คราบ|ครัช|คร๊าฟ|"
+    r"ค่ะ|คะ|ค่า|ค๊า|จ้า|จ้ะ|จร้า|จ๋า|ฮะ|ฮับ|ที|หน่อย|หนอย|"
+    r"แหน่|แน่|หน่อยจ้า|น่อย|น้อย|ด้วย|ทีนึง|อีกที|อีกครั้ง|ได้ไหม|ได้มั้ย|ได้มัย|"
+    r"ให้หน่อย|ให้ที|ให้ด้วย|ให้ผม|มาหน่อย|มาที|มาด้วย|มา|นะ|น่ะ|"
+    r"ได้บ้าง|ได้|ไหม|มั้ย|มัย|บ้าง|จะโอนเงิน|จะโอน|จะฝาก|แอดมิน|แอด|พี่|ผม|pls|please)$"
+)
+
+
+def is_account_request(text: str) -> bool:
+    if not text or len(text) > 160 or any(c.isdigit() for c in text):
+        return False
+    # Allow spacing, บ.ช. / บ/ช, zero-width spaces, polite wording and emoji.
+    s = re.sub(r"[\s\u200b-\u200f\ufeff.。/\\,!?！？:：~ๆ]+", "", text.casefold())
+    s = s.strip("🙏🏻🏼🏽🏾🏿🏦💰💸💵🙇♂♀️😊❤️👍🥺🤍")
+    s = re.sub(r"([บาเยะคจ])\1+$", r"\1", s)
+    s = re.sub(r"^(?:สวัสดี)?(?:@?(?:เถ้าแก่น้อย(?:บอท)?|แอดมิน|แอด|พี่|บอท))?(?:ครับ|ค้าบ|คับ|คะ|ค่ะ|จ้า)?", "", s)
+    s = re.sub(r"^(?:ผม|หนู|เรา)?(?:รบกวน|กรุณา)?(?:ช่วย)?(?:อยากได้|ต้องการ|รับ|ขอรับ|ขอดู|ขอทราบ|ขอเป็น|ขอ|เอา|ส่ง|แจ้ง|บอก|แปะ|แชร์|จัด|มี|please)?", "", s)
+    for _ in range(9):
+        if _ACCOUNT_COMMAND.fullmatch(s):
+            return True
+        shorter = _ACCOUNT_ENDING.sub("", s)
+        if shorter == s:
+            break
+        s = shorter
+    return False
+
+
+
 def account_send_slip_flex() -> dict:
     """
     FLEX ปุ่มกะทัดรัด สำหรับให้กดไปขอบัญชีใน DM
@@ -2700,7 +2747,7 @@ def handle_text(event: dict):
         return
 
     # ====== คำสั่งเดิม ======
-    if text == "บช":
+    if is_account_request(text):
         if not (_account_digits(ACCOUNT_NUMBER) and ACCOUNT_NAME and ACCOUNT_BANK and ACCOUNT_BANK_SHORT):
             reply_line(reply_token, [text_message("ยังตั้งค่าบัญชีรับเงินไม่ครบ กรุณาติดต่อแอดมิน")])
             return
