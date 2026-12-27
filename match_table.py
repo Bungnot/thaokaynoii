@@ -456,10 +456,16 @@ def init_schema(db):
         """CREATE TABLE IF NOT EXISTS mx_review (
            event TEXT PRIMARY KEY, owner TEXT NOT NULL, payload TEXT NOT NULL)""",
         "CREATE INDEX IF NOT EXISTS mx_review_owner ON mx_review(owner)",
+        """CREATE TABLE IF NOT EXISTS mx_rounds (
+           room TEXT NOT NULL, camp_key TEXT NOT NULL, day INTEGER NOT NULL,
+           number INTEGER NOT NULL, PRIMARY KEY(room,camp_key))""",
         """CREATE TABLE IF NOT EXISTS mx_camp_since (
            room TEXT PRIMARY KEY, starts TEXT NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS mx_lists (
            room TEXT PRIMARY KEY, stamp INTEGER NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS mx_admin_exemptions (
+           uid TEXT PRIMARY KEY, excluded INTEGER NOT NULL CHECK(excluded IN (0,1)),
+           changed_by TEXT NOT NULL, stamp INTEGER NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS mx_commands (
            room TEXT, mid TEXT, PRIMARY KEY(room,mid))""",
         """CREATE TABLE IF NOT EXISTS mx_nodes (
@@ -491,7 +497,7 @@ def _norm(s):
 # Thai combining marks. Split the actual message instead of enumerating all
 # substrings of every camp. Only accept a split if parse_offer accepts the rest.
 _THAI_MARKS = re.compile(r'[\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]')
-_RANGE = re.compile(r'(?:ราคา\s*[:：]?\s*)?\d{2,3}\s*[-−–—/]\s*\d{2,3}')
+_RANGE = re.compile(r'(?:ราคา\s*[:：]?\s*)?\d{2,3}(?:\s*[-−–—/]\s*\d{2,3})?')
 _DECORATION = ' \t🚀⛔🛑🔴❌‼️▪️•✨⭐🔥'
 
 
@@ -499,11 +505,13 @@ def _announcement(text):
     """Read the admin's camp / range pairs. Never interpret the range as an amount."""
     names = {}
     previous = ''
+    marked = any(c in text for c in '⛔🚀🛑🔴')
     for raw in text.splitlines():
         line = re.sub(r'[\u200b\u200c\u200d\ufeff]', '', raw).strip(_DECORATION)
         if not line:
             continue
-        if not _RANGE.fullmatch(line.translate(PLAY_COMMAND_TRANSLATION)):
+        price = line.translate(PLAY_COMMAND_TRANSLATION)
+        if not _RANGE.fullmatch(price) or (not marked and not re.search(r'[-/]',price)):
             previous = line
             continue
         name = re.sub(r'^ค่าย(?:\s*[:：]\s*|\s+)', '', previous).strip(_DECORATION)
@@ -563,6 +571,70 @@ def find_camp_in_text(text, camps):
     return raw, names[0], []
 
 
+def _round_title(name, number):
+    return name if number <= 1 else f'{name}({number})'
+
+
+def _round_day(stamp):
+    # LINE supplies Unix milliseconds. Thailand is UTC+07:00 throughout the year.
+    return (stamp + 7 * 3600 * 1000) // 86400000
+
+
+def _assign_rounds(db, room, active, stamp, names, starts):
+    """The caller has already rejected duplicate and stale announcements."""
+    from datetime import datetime
+    day = _round_day(stamp)
+    retained = {_norm(n) for n in json.loads(active['camps'])} if active else set()
+    prior = {r['camp_key']: r for r in db.execute(
+        'SELECT camp_key,day,number FROM mx_rounds WHERE room=?', (room,))}
+    board = json.loads(_board_row(db)['body'])
+    opened = {_norm(t['title']) for t in board['tables']}
+    closed = set()
+    for t in board['history']:
+        try:
+            when = datetime.fromisoformat(t['closedAtISO'].replace('Z','+00:00'))
+            if _round_day(int(when.timestamp()*1000)) == day:
+                closed.add(_norm(t['title']))
+        except (ValueError,OverflowError,OSError):
+            continue
+    closed -= opened
+    # A confirmed result from before midnight may not have been collected yet.
+    reserved = opened | {_norm(json.loads(r[0])['camp']) for r in db.execute('SELECT payload FROM mx_queue')}
+    for r in db.execute('SELECT payload FROM mx_review'):
+        reserved.update(_norm(n) for n in json.loads(r[0])['choices'])
+    changed = set()
+    for name in names:
+        k = _norm(name)
+        old = prior.get(k)
+        # Carry over an active list from a version that did not yet track round numbers.
+        previous_day = old['day'] if old else _round_day(starts.get(k,stamp))
+        number = old['number'] if old else 1
+        if previous_day != day:
+            number = 1
+            while _norm(_round_title(name,number)) in reserved:
+                number += 1
+            changed.add(k)
+        elif old or k in retained:
+            # A new single-camp message is a new round even at the very same price.
+            # Extending a multi-camp list keeps its existing entries and open offers.
+            if len(names)==1 or k not in retained or (old and _norm(_round_title(name,number)) in closed):
+                number += 1
+                while _norm(_round_title(name,number)) in reserved:
+                    number += 1
+                changed.add(k)
+        db.execute("""INSERT INTO mx_rounds(room,camp_key,day,number) VALUES(?,?,?,?)
+                      ON CONFLICT(room,camp_key) DO UPDATE SET day=excluded.day, number=excluded.number""",
+                   (room,k,day,number))
+    return changed
+
+
+def _display_camp(db,room,name):
+    row = db.execute("SELECT number FROM mx_rounds WHERE room=? AND camp_key=?",
+                     (room,_norm(name))).fetchone()
+    return _round_title(name,row[0]) if row else name
+
+
+
 def _apply_announcement(db,room,active,uid,mid,stamp,names):
     # Only a bot admin's ordinary list can start tracking. Subsequent announcements
     # never redirect a group's confirmed pairs to a different recipient.
@@ -584,10 +656,11 @@ def _apply_announcement(db,room,active,uid,mid,stamp,names):
     if active:
         for name in json.loads(active['camps']):
             starts.setdefault(_norm(name),active['opened'])
-    starts = {_norm(name):starts.get(_norm(name),stamp) for name in names}
+    changed = _assign_rounds(db,room,active,stamp,names,starts)
+    starts = {_norm(name):stamp if _norm(name) in changed else starts.get(_norm(name),stamp) for name in names}
     db.execute("INSERT OR REPLACE INTO mx_camp_since VALUES (?,?)",(room,json.dumps(starts)))
-    # Previously confirmed rows stay intact. Retire only open posts for removed camps.
-    known = {_norm(name) for name in names}
+    # Previously confirmed rows stay intact. Retire open posts for removed camps and previous rounds.
+    known = {_norm(name) for name in names} - changed
     old = db.execute("""SELECT p.mid,p.camp,c.names FROM mx_nodes p
                         LEFT JOIN mx_candidates c ON c.room=p.room AND c.mid=p.mid
                         WHERE p.room=? AND p.state='post'""",(room,)).fetchall()
@@ -677,10 +750,15 @@ def _resolve(db, room, owner, child, parent):
                (room,take['mid'],mid))
     # Consume this reply once, but leave the original offer open for other players.
     # Only the two actual participants count, not the owner of the group announcement.
-    admins = db.execute("SELECT COUNT(*) FROM bot_admins WHERE uid IN (?,?)",
-                        (maker,take['sender'])).fetchone()[0]
-    if admins == 2:
-        return  # No board row or ambiguous-name review for an admin-only match.
+    admins = {row[0] for row in db.execute(
+        "SELECT uid FROM bot_admins WHERE uid IN (?,?)", (maker,take['sender']))}
+    if len(admins) == 2:
+        return
+    if admins:
+        member_uid = take['sender'] if maker in admins else maker
+        if db.execute("SELECT 1 FROM mx_admin_exemptions WHERE uid=? AND excluded=1",
+                      (member_uid,)).fetchone():
+            return
     amount = take['amount']
     a,b = post['name'],take['name']
     if _norm(a)==_norm(b):
@@ -688,12 +766,14 @@ def _resolve(db, room, owner, child, parent):
         b += ' · '+hashlib.sha256(take['sender'].encode()).hexdigest()[:6]
     if post['side']!='ชนะ':
         a,b = b,a
-    price = post['label'].format(amount) + ' ' + post['camp']
-    payload = dict(camp=post['camp'],chaser=a,holder=b,price=price,amount=amount)
+    # Freeze the title before queuing, even if the dashboard is closed.
+    camp = _display_camp(db,room,post['camp'])
+    price = post['label'].format(amount) + ' ' + camp
+    payload = dict(camp=camp,chaser=a,holder=b,price=price,amount=amount)
     event = hashlib.sha256((room+'|'+mid).encode()).hexdigest()
     choices = db.execute("SELECT names FROM mx_candidates WHERE room=? AND mid=?",(room,pid)).fetchone()
     if choices:
-        payload.update(choices=json.loads(choices[0]),play=post['label'].format(amount))
+        payload.update(choices=[_display_camp(db,room,n) for n in json.loads(choices[0])],play=post['label'].format(amount))
         db.execute("INSERT INTO mx_review(owner,event,payload) VALUES(?,?,?)",
                    (owner,event,json.dumps(payload,ensure_ascii=False)))
     else:
@@ -802,6 +882,62 @@ def _private(db, uid, text, issue):
     return 'LINE1.'+base64.urlsafe_b64encode((base+'|'+key).encode()).decode().rstrip('=')
 
 
+# Administrative commands require an explicit verb and one real LINE user mention.
+_EXEMPT_COMMAND = re.compile(
+    r'^(ยกเว้น|ไม่กรอก|เช็คยกเว้น|เช็กยกเว้น|ยกเลิกยกเว้น|เลิกยกเว้น|กรอกปกติ)(?=\s|@|$)'
+)
+
+
+def _mentioned_member(msg, command):
+    mention = msg.get('mention')
+    items = mention.get('mentionees') if isinstance(mention,dict) else None
+    if not isinstance(items,list) or len(items)!=1 or not isinstance(items[0],dict):
+        return None
+    entry = items[0]
+    uid = entry.get('userId')
+    if (entry.get('type')!='user' or entry.get('isSelf') or not isinstance(uid,str)
+            or not uid.strip() or len(uid)>128):
+        return None
+    raw = msg.get('text','')
+    # Match the tagged span, not a typed name that might precede a different tag.
+    before, at, rest = raw.partition('@')
+    if not at or before.strip()!=command or not rest.strip():
+        return None
+    tag = ('@'+rest).rstrip().rstrip('\u200b\ufeff')
+    # The prefix contains only Thai letters and spaces. A name can contain emoji.
+    if entry.get('index',len(before)) != len(before):
+        return None
+    if entry.get('length',len(tag)) not in (len(tag),len(tag.encode('utf-16-le'))//2):
+        return None
+    return uid.strip()
+
+
+def _exempt_command(db,room,mid,admin_uid,stamp,command,msg):
+    if not db.execute('INSERT OR IGNORE INTO mx_commands VALUES (?,?)',(room,mid)).rowcount:
+        return None
+    member = _mentioned_member(msg,command)
+    if not member:
+        return f'พิมพ์ {command} ตามด้วย @ แล้วเลือกสมาชิก 1 คนจากรายชื่อ LINE'
+    if db.execute('SELECT 1 FROM bot_admins WHERE uid=?',(member,)).fetchone():
+        return 'บัญชีนี้เป็นแอดมินอยู่แล้ว ระบบจะข้ามคู่แอดมินกับแอดมินเสมอ'
+    old = db.execute('SELECT excluded,stamp FROM mx_admin_exemptions WHERE uid=?',(member,)).fetchone()
+    if command in ('เช็คยกเว้น','เช็กยกเว้น'):
+        return ('บัญชีนี้ได้รับการยกเว้นเมื่อจับคู่กับแอดมินทุกกลุ่ม' if old and old[0]
+                else 'บัญชีนี้กรอกอัตโนมัติตามปกติ')
+    if old and stamp<old[1]:
+        return 'มีคำสั่งใหม่กว่าแล้ว จึงคงการตั้งค่าล่าสุดไว้'
+    excluded = int(command in ('ยกเว้น','ไม่กรอก'))
+    # Keep a removal timestamp to prevent a delayed older add from re-enabling it.
+    db.execute("""INSERT INTO mx_admin_exemptions(uid,excluded,changed_by,stamp) VALUES(?,?,?,?)
+                  ON CONFLICT(uid) DO UPDATE SET excluded=excluded.excluded,
+                      changed_by=excluded.changed_by,stamp=excluded.stamp""",
+               (member,excluded,admin_uid,stamp))
+    if excluded:
+        return '✅ ยกเว้นบัญชีที่แท็กเมื่อจับคู่กับแอดมินทุกกลุ่มแล้ว คู่กับสมาชิกทั่วไปยังกรอกตามปกติ'
+    return '✅ ยกเลิกการยกเว้นแล้ว คู่ใหม่ของบัญชีนี้จะกรอกตามปกติทุกกลุ่ม'
+
+
+
 def handle(event,text,admin,get_db,issue,reply):
     source = event.get('source') or {}
     uid = source.get('userId')
@@ -819,6 +955,16 @@ def handle(event,text,admin,get_db,issue,reply):
     mid = msg.get('id')
     if not room or not mid:
         return False
+    manage = _EXEMPT_COMMAND.match(text)
+    if manage and (len(text)==manage.end() or text[manage.end():].lstrip().startswith('@')):
+        if admin:
+            with closing(get_db()) as db,db:
+                db.execute('BEGIN IMMEDIATE')
+                result = _exempt_command(db,room,mid,uid,int(event.get('timestamp') or time.time()*1000),
+                                         manage[1],msg)
+            if result:
+                reply(result)
+        return True
     announcement = _announcement(text) if admin and '\n' in text and len(text)<=5000 else []
     if not announcement and (len(text)>240 or '\n' in text):
         return False
