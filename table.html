@@ -458,7 +458,7 @@ function buildSummary(rows) {
     if (!nums) return;
 
     nums.forEach(n => {
-      if (n.length >= 3 || r[6]) {
+      if (n.length >= 3) {
         const val = parseInt(n, 10);
         total += val;
 
@@ -640,7 +640,7 @@ function collectPayerFeeSummaryFromRows(rows, campTitle = "") {
         if (!nums) return;
 
         nums.forEach(n => {
-            if (!r[6] && n.length < 3) return;
+            if (n.length < 3) return;
             const amount = parseInt(n, 10);
             const fee = Math.round(amount * 10) / 100;
 
@@ -662,16 +662,34 @@ function collectPayerFeeSummaryFromRows(rows, campTitle = "") {
     return summary;
 }
 
-function mxNumbers(row) {
-    const price = row[1] || '';
-    const line = row[6];
-    if (line && price === line.price) return [String(line.amount)];
-    if (line) {
-        // An operator can correct just the amount without counting the odds or camp digits.
-        const change = price.match(/^\S+\s+(\d+)(?:\s|$)/);
-        if (change) return [change[1]];
+// Only the stake counts. Ignore short odds, numbered rounds and names on matched rows.
+// Odds may themselves be three digits. Strip the bounds before reading any stakes.
+const oddsPrefix=/^\s*(?:ตัว\s*)?\d{1,3}(?:\s*[-/]\s*\d{1,3})?(?:\s*[+-]\s*\d+)?\s*(?=(?:ช่างไล่|ใล่|ช่างใล่|ชล|ล|ไล|ชถ|ชย|ยั่ง|ถอย|ช่างรับ|รับช่าง|รับ|ช่างถอย|ยั้ง|ช่างยั้ง|ย|ถ|ช่างไม่ชนะ|ช่างบ่ชนะ|ช่างบ้ชนะ|ช่างแพ้)\s*(?:\d|$))/u;
+function priceNumbers(price){
+    const play=price.normalize('NFKC').replace(/[๐-๙]/g,d=>String(d.charCodeAt(0)-0x0e50))
+        .replace(/[Oo]/g,'0').replace(/[−–—]/g,'-').replace(/\(\d+\)\s*$/,'')
+        .replace(/\b\d{1,3}(?:,\d{3})+\b/g,n=>n.replaceAll(',',''));
+    if(/^(?:ตัว\s*)?\d{1,3}\s*[-/]\s*\d{1,3}\s*$/.test(play))return [];
+    return play.replace(oddsPrefix,' ').match(/\d{3,}/g)||[];
+}
+function mxNumbers(row){
+    const price=row[1]||'', line=row[6];
+    if(line&&price===line.price){
+        // A former manual edit could cache both bounds as part of the stake.
+        const bounds=price.match(oddsPrefix)?.[0].match(/\d{3,}/g);
+        if(bounds){
+            const stated=price.replace(oddsPrefix,'').match(/^[^\d\s]+\s*(\d+)(?:\s|ชตย|$)/u);
+            if(stated&&line.amount===Number(stated[1])+bounds.reduce((n,x)=>n+Number(x),0))
+                return Number(stated[1])>=100?[String(Number(stated[1]))]:[];
+        }
+        return line.amount>=100?[String(line.amount)]:[];
     }
-    return price.replace(/[Oo]/g, '0').match(/\d+/g);
+    if(line){
+        // A previously edited row can still carry the original matching metadata.
+        const original=line.price.match(/^\S+\s+\d+(?:\s+ชตย)?\s+(.+)$/);
+        if(original&&price.endsWith(' '+original[1]))return priceNumbers(price.slice(0,-original[1].length-1));
+    }
+    return priceNumbers(price);
 }
 const mxInitial=__MX_INITIAL__;
 const mxClone=x=>JSON.parse(JSON.stringify(x));
@@ -836,7 +854,7 @@ function pair(r,t){
     const label=r[1].trim(), value=amount(r);
     let alias=label;
     if(r[6]&&label.endsWith(' '+t.title))alias=label.slice(0,-t.title.length-1);
-    alias=alias.replace(/[\d,]+(?=\s*(ชตย)?$)/,'').trim();
+    alias=value?alias.replace(/\d{3,}(?=\s*(ชตย)?$)/,'').trim():'';
     return `<div data-row="${r[7]}" class="pair grid-row">${person(r,0)}
       <button class="price" title="${esc(label)}" aria-label="ดูแผล ${esc(label)}" data-act="row">${alias?`<small class="cut">${esc(alias)}</small>`:''}<strong class="cut">${value?num(value):esc(label||'—')}</strong></button>
       ${person(r,2)}</div>`;
@@ -907,9 +925,41 @@ function fail(s){if($('sheet').open)$('form-error').textContent=s;else toast(s);
 function confirmBox(title,text,ok,fn,destructive=false,watch=null){
     sheet(title,`<div class="stack"><div class="wrap">${text}</div><div class="rowbtns">${btn('dismiss','ยกเลิก')}${btn('ok',ok,destructive?'danger':'action')}</div></div>`,{fn,watch});
 }
+// A legacy board may already have several open rounds. Never move their rows silently.
+const roundBase=title=>campKey(title).replace(/\((?:[2-9]|[1-9]\d{1,8})\)$/,'');
+const related=t=>mxCurrent.tables.filter(other=>other.id!==t.id&&roundBase(other.title)===roundBase(t.title));
+function mergeMenu(target){
+    const options=related(target);
+    if(!options.length)return fail('ไม่พบค่ายชื่อเดียวกันที่ยังเปิดอยู่');
+    sheet('รวมแผลค่ายเดียวกัน',`<div class="stack"><div class="wrap">เลือกตารางที่จะย้ายแผลเข้า <b>${esc(target.title)}</b></div>
+        ${options.map(other=>line('mergeFrom','flag',other.title,other.rows.length+' แผล'+(hidden?'':' · '+money(total(other))),idAttr(other.id))).join('')}
+        ${btn('dismiss','ยกเลิก')}</div>`,{watch:target});
+}
+function mergeFrom(target,source){
+    if(!target||!source||!related(target).includes(source))return fail('ข้อมูลเปลี่ยนแล้ว กรุณาเลือกใหม่');
+    const count=target.rows.length+source.rows.length;
+    confirmBox('ยืนยันรวมแผล',`ย้าย ${source.rows.length} แผลจาก <b>${esc(source.title)}</b> เข้า <b>${esc(target.title)}</b>
+        <p>รวม ${count} แผล${hidden?'':' · '+money(total(target)+total(source))}</p>
+        <p class="sub">จะเหลือตาราง ${esc(target.title)} เพียงตารางเดียวจากสองรายการนี้ ผลและเครื่องหมายติ๊กของแต่ละแผลจะคงอยู่ กรุณาตรวจว่าเป็นรอบเดียวกันก่อนรวม</p>`,'ยืนยันรวมแผล',()=>{
+        commitShared(null,b=>{
+            const dst=b.tables.find(x=>x.id===target.id), src=b.tables.find(x=>x.id===source.id);
+            if(!mxEqual(dst,target)||!mxEqual(src,source))return false;
+            for(const r of src.rows){
+                if(r[6]&&r[1]===r[6].price&&r[1].endsWith(' '+src.title)){
+                    r[6].price=r[1]=r[1].slice(0,-src.title.length)+dst.title;
+                }
+                dst.rows.push(r);
+            }
+            b.tables=b.tables.filter(x=>x.id!==src.id);
+            return true;
+        },'รวมแผลเข้า '+target.title+' แล้ว',target.id);
+    },false,target);
+}
+
 function actionMenu(t){
     const at=idAttr(t.id);
     sheet('ค่าย : '+t.title,`<div class="mini-stats"><div><span class="sub">ยอดเล่น</span><strong>${money(total(t))}</strong></div><div><span class="sub">กำไรที่รอปิด</span><strong>${hidden?'••••':money(fee(t))}</strong></div></div>
+    ${related(t).length?line('mergeMenu','flag','รวมแผลค่ายเดียวกัน','',at):''}
     ${line('rename','edit','แก้ไขชื่อค่าย','',at)}
     ${line('capture','camera','คัดลอกรูปตาราง','',at)}
     ${line('sortC','sort','เรียงชื่อคนไล่ที่ซ้ำกัน','',at)}
@@ -967,7 +1017,8 @@ function rowForm(t,r){
         <form id="form" class="stack">
         ${r?`<div class="wrap fullnames"><span class="green">${esc(r[0])}</span><span class="sub"> พบ </span><span class="red">${esc(r[2])}</span></div>`:''}
         ${field('chaser','คนไล่',r?.[0]||'','green','ชื่อคนไล่')}
-        ${field('price','ราคา',r?.[1]||'','','เช่น ชล 500 หรือ 500')}
+        ${field('price','ราคา',r?.[1]||'','','เช่น -5ถ 500 หรือ ชล 1,000')}
+        <small class="sub">ยอดเล่นต้องมีอย่างน้อย 3 หลัก เช่น 280-310ล450 คิด 450 บาท</small>
         ${field('holder','คนยั้ง',r?.[2]||'','red','ชื่อคนยั้ง')}
         <div class="between"><span class="sub">ยอดที่นำไปคิด</span><b id="readSum"></b></div>
         <div class="rowbtns">${r?btn('deleteRow','ลบแผล','danger','trash',idAttr(t.id)+' data-row="'+r[7]+'"'):''}<button class="action">${r?'บันทึก':'เพิ่มแผล'}</button></div></form>`,{watch:t,editing:true,row:r,focus:r?null:'chaser'});
@@ -977,9 +1028,11 @@ function rowForm(t,r){
         if(!r||r[1]!==row[1]){
             const price=row[1].replace(/\b\d{1,3}(?:,\d{3})+\b/g,v=>v.replaceAll(',',''));
             row[1]=price;
-            // Keep the amount on a manually entered short price separate from any odds.
-            if(!row[6]&&/^(?:ชล|ชถ)?\s*\d{1,2}$/u.test(price)){
-                row[6]={id:row[7],price,amount:Number(price.match(/\d+$/)[0])};
+            // LINE rows carry the full camp title in their price, even when it contains digits.
+            if(row[6]||price.endsWith(' '+t.title)){
+                const play=price.endsWith(' '+t.title)?price.slice(0,-t.title.length-1):price;
+                const stake=priceNumbers(play).reduce((sum,n)=>sum+Number(n),0);
+                row[6]={id:row[6]?.id||row[7],price,amount:stake};
             }
         }
         return row;
@@ -989,7 +1042,7 @@ function rowForm(t,r){
         e.preventDefault();const row=values();
         if(!row.slice(0,3).every(valid))return fail('กรุณากรอกชื่อและราคาให้ครบ');
         if(!playerKey(row[0])||!playerKey(row[2])||playerKey(row[0])===playerKey(row[2]))return fail('คนไล่และคนยั้งต้องเป็นคนละชื่อ');
-        if(/\d[.,]\d|^-\s*\d/.test(row[1])||!Number.isSafeInteger(amount(row))||!amount(row))return fail('ใส่ราคาที่นับได้ เช่น ชล 500');
+        if(/\d[.,]\d|^[-−]\s*\d{3}/.test(row[1])||!Number.isSafeInteger(amount(row))||!amount(row))return fail('กรุณาใส่จำนวนเงินอย่างน้อย 3 หลัก เช่น -5ถ 500');
         if(r&&r[3]&&(amount(row)!==amount(r)||row[0]!==r[0]||row[2]!==r[2]))row[4]=row[5]=0;
         update(b=>{const target=b.tables.find(a=>a.id===t.id);if(r)target.rows[target.rows.findIndex(x=>x[7]===row[7])]=row;else target.rows.push(row);});
     };
@@ -1010,11 +1063,15 @@ function closeCamp(t,draw){
         const rows=mxClone(t.rows);
         if(draw)rows.forEach(r=>r[3]='');
         const records=buildPayerArchiveRecords(rows,t.title,date);
-        update(b=>{
+        const closedAtISO=date.toISOString(),timestamp=date.toLocaleString('th-TH');
+        const archive=records.length?{id:mxId(),title:t.title,closedAtISO,monthKey:getMonthKey(date),monthLabel:getThaiMonthLabel(date),rows:records}:null;
+        const change={kind:'close',id:t.id,draw,profit,timestamp,closedAtISO,archive};
+        commitShared(change,b=>{
+            if(!mxEqual(b.tables.find(x=>x.id===t.id),t))return false;
             b.tables=b.tables.filter(x=>x.id!==t.id);
-            b.history.push({...t,rows,profit,timestamp:date.toLocaleString('th-TH'),closedAtISO:date.toISOString()});
-            if(records.length)b.fees.push({id:mxId(),title:t.title,closedAtISO:date.toISOString(),monthKey:getMonthKey(date),monthLabel:getThaiMonthLabel(date),rows:records});
-            if(b.tables.length&&!b.tables.some(x=>openIds.has(x.id)))openIds.add(b.tables[0].id);
+            b.history.push({...t,rows,profit,timestamp,closedAtISO});
+            if(archive)b.fees.push(archive);
+            return true;
         },'ปิดยอด '+t.title+' แล้ว');
     },false,t);
 }
@@ -1095,13 +1152,14 @@ function refreshNow(){
     if(!busy)schedule(0);
 }
 let session=!demo, modeText=demo?'ตัวอย่าง':'กำลังเชื่อม',busy=false,timer=0,roomCount=0,choosing=false;
-async function api(action,fields={}){
+async function api(action,fields={},persist=false){
         const controller=new AbortController(), deadline=setTimeout(()=>controller.abort(),15000);
         try{
+            const body=JSON.stringify({action,...fields});
             const res=await fetch('/table/feed',{
                 method:'POST',mode:'same-origin',credentials:'same-origin',cache:'no-store',redirect:'error',
                 signal:controller.signal,headers:{'X-Table-Scope':adminScope,'Content-Type':'application/json'},
-                body:JSON.stringify({action,...fields})
+                body,keepalive:persist && new Blob([body]).size<=60000
             });
             if(res.status===401){session=null;location.replace('/table');throw Error('auth');}
             if(res.status===422||res.status===413) throw Error('invalid');
@@ -1135,17 +1193,73 @@ async function choose(){
     catch{toast('ตรวจสอบข้อมูลล่าสุดอีกครั้ง');}
     finally{choosing=false;schedule(0);}
 }
-async function poll(){
-    if(!session||busy)return;
+// A closing balance must not appear in the shared view until SQLite acknowledges it.
+let committing=false, pollTask=null, writingBoard=false, syncVersion=0;
+async function commitShared(change,apply,message,expand=null){
+    if(committing||copying)return fail('กรุณารอรายการก่อนหน้าแล้วลองอีกครั้ง');
+    const modal=currentModal;
+    const buttons=$('sheet').querySelectorAll('button');
+    const ok=$('sheet').querySelector('[data-act=ok]'),label=ok.textContent;
+    committing=true;
+    clearTimeout(timer);
+    buttons.forEach(btn=>btn.disabled=true);
+    ok.textContent='กำลังบันทึก…';
+    fail('');
+    try{
+        // A slow read must not delay sending a close. A pending write owns the revision.
+        if(busy&&writingBoard)await pollTask;
+        ++syncVersion;
+        if(currentModal!==modal||(!session&&!demo))return;
+        busy=true;
+        const draft=mxClone(mxCurrent);
+        if(!apply(draft)){
+            dismiss();toast('ข้อมูลเปลี่ยนแล้ว กรุณาตรวจสอบอีกครั้ง');return;
+        }
+        if(!demo){
+            report('wait','กำลังบันทึก');
+            // Usually only the closing details travel. Include unflushed edits atomically if needed.
+            const fields=!change||dirty()?{board:draft}:{change};
+            const result=await api('save',{revision:mxRevision,...fields},true);
+            if(result.saved!==true){
+                if(!result.board)throw Error('offline');
+                dismiss();toast('ข้อมูลเปลี่ยนแล้ว กรุณาตรวจรายการล่าสุดก่อนยืนยันอีกครั้ง');
+                return;
+            }
+            mxRevision=result.revision;
+            mxBase=draft;
+            modeText='ออนไลน์';report('ok',modeText);
+        }
+        mxCurrent=draft;
+        if(expand)openIds.add(expand);
+        if(draft.tables.length&&!draft.tables.some(x=>openIds.has(x.id)))openIds.add(draft.tables[0].id);
+        dismiss();render();toast(message);
+    }catch(e){
+        const invalid=e.message==='invalid';
+        modeText=invalid?'บันทึกไม่ได้':'ออฟไลน์';
+        report('bad',modeText);
+        fail(invalid?'บันทึกไม่สำเร็จ กรุณาตรวจข้อมูลหรือติดต่อผู้ดูแล':'ยังยืนยันการบันทึกไม่ได้ กรุณาตรวจอินเทอร์เน็ตและประวัติก่อนลองอีกครั้ง');
+    }finally{
+        committing=false;busy=false;
+        buttons.forEach(btn=>btn.disabled=false);
+        ok.textContent=label;
+        schedule(0);
+    }
+}
+function poll(){
+    if(!session||busy||committing)return;
+    writingBoard=dirty();
+    pollTask=syncBoard(++syncVersion,writingBoard);
+}
+async function syncBoard(version,writing){
     busy=true;
     let delay=1800;
-    const outgoing=mxCurrent,writing=dirty();
+    const outgoing=mxCurrent;
     // A tap during an automatic read or a pending save queues one full read after it.
     const manual=refreshPending&&!writing;
     let warn=false;
     try{
         const result=await api(writing?'save':'read',{revision:manual?-1:mxRevision,...(writing?{board:outgoing}:{})});
-        if(!session)return;
+        if(!session||version!==syncVersion)return;
         if(!choosing)showReview(result.review);
         roomCount=result.rooms;
         if(result.saved){
@@ -1184,17 +1298,21 @@ async function poll(){
         modeText='ออนไลน์';
         if(dirty()){report('wait','กำลังบันทึก');delay=80;}else report('ok',modeText);
     }catch(e){
+        if(version!==syncVersion)return;
         modeText=e.message==='invalid'?'บันทึกไม่ได้':'ออฟไลน์';
         report('bad',modeText);delay=4200;
         if(refreshPending){
             setRefreshing(false);
             toast(e.message==='invalid'?'ยังบันทึกไม่ได้ กรุณาตรวจรายการก่อนรีเฟรช':'รีเฟรชไม่สำเร็จ กรุณาตรวจการเชื่อมต่อแล้วลองอีกครั้ง');
         }
-    }finally{busy=false;schedule(refreshPending?0:delay);}
+    }finally{
+        if(version===syncVersion){busy=false;schedule(refreshPending?0:delay);}
+    }
 }
 document.addEventListener('visibilitychange',()=>schedule(0));
 window.addEventListener('online',()=>schedule(0));
-window.addEventListener('beforeunload',e=>{if(session&&dirty()){e.preventDefault();e.returnValue='';}});
+window.addEventListener('pageshow',e=>{if(e.persisted)schedule(0);});
+window.addEventListener('beforeunload',e=>{if(session&&(committing||dirty())){e.preventDefault();e.returnValue='';}});
 function syncSheet(){
     sheet('ตารางร่วมของแอดมิน',demo?
         '<p>หน้านี้ใช้ข้อมูลตัวอย่าง ลองแก้ไขได้โดยไม่มีผลกับข้อมูลจริง โหลดหน้าใหม่เพื่อเริ่มต้นอีกครั้ง</p>':
@@ -1272,7 +1390,11 @@ function resetProfit(){
     confirmBox('ล้างกำไรสะสม',`เริ่มนับกำไรใหม่${from}ที่ <b>฿0.00</b> ${scope}
         <p class="sub gap-top">ตารางที่เปิดอยู่ ยอดเล่น ประวัติปิดยอด และสรุปคนเสีย % จะยังอยู่ครบ</p>`,'ยืนยันล้างกำไร',()=>{
         if(!mxEqual(before,mxCurrent.history))return fail('ประวัติปิดยอดเปลี่ยนแล้ว กรุณาปิดหน้าต่างและตรวจยอดอีกครั้ง');
-        update(b=>{for(const h of b.history)h.profitCleared=1;},'เริ่มนับกำไรใหม่แล้ว');
+        commitShared({kind:'clearProfit'},b=>{
+            if(!mxEqual(before,b.history))return false;
+            for(const h of b.history)h.profitCleared=1;
+            return true;
+        },'เริ่มนับกำไรใหม่แล้ว');
     },true);
 }
 function confirmReset(feesOnly){
@@ -1312,8 +1434,8 @@ async function capture(act,id,key,index){
 }
 
 
-$('sheet').addEventListener('cancel',()=>{currentModal=null;});
-$('sheet').addEventListener('click',e=>{if(e.target===$('sheet')&&e.clientY<$('sheet').getBoundingClientRect().top)dismiss();});
+$('sheet').addEventListener('cancel',e=>{if(committing)e.preventDefault();else currentModal=null;});
+$('sheet').addEventListener('click',e=>{if(!committing&&e.target===$('sheet')&&e.clientY<$('sheet').getBoundingClientRect().top)dismiss();});
 $('query').addEventListener('input',e=>{query=e.target.value;renderList()});
 $('find-icon').innerHTML=ic('search',20);$('clear-icon').innerHTML=ic('x',18);
 document.addEventListener('keydown',e=>{
@@ -1325,6 +1447,7 @@ document.addEventListener('keydown',e=>{
     }
 });
 document.addEventListener('click',async e=>{
+    if(committing)return;
     const el=e.target.closest('[data-act]');if(!el)return;
     const act=el.dataset.act,id=el.closest('[data-id]')?.dataset.id,rid=el.closest('[data-row]')?.dataset.row;
     const t=findTable(id),r=t?.rows.find(x=>x[7]===rid),tm=timers.find(x=>x.id===id);
@@ -1349,6 +1472,8 @@ document.addEventListener('click',async e=>{
         case 'jump':jump(id);break;
         case 'options':actionMenu(t);break;
         case 'newTable':tableForm();break;
+        case 'mergeMenu':mergeMenu(t);break;
+        case 'mergeFrom':mergeFrom(currentModal?.watch,t);break;
         case 'rename':tableForm(t);break;
         case 'newRow':rowForm(t);break;
         case 'row':rowForm(t,r);break;

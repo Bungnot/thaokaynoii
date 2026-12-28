@@ -481,6 +481,7 @@ def init_schema(db):
         "CREATE INDEX IF NOT EXISTS mx_owner ON mx_queue(owner,seq)",
     ):
         db.execute(sql)
+    _init_round_marks(db)
 
 
 def _safe(s):
@@ -576,63 +577,109 @@ def _round_title(name, number):
 
 
 def _round_day(stamp):
-    # LINE supplies Unix milliseconds. Thailand is UTC+07:00 throughout the year.
     return (stamp + 7 * 3600 * 1000) // 86400000
 
 
-def _assign_rounds(db, room, active, stamp, names, starts):
-    """The caller has already rejected duplicate and stale announcements."""
+def _round_parts(title):
+    key = _norm(title)
+    suffix = re.search(r'\(([1-9]\d{0,8})\)$', key)
+    if suffix and int(suffix[1]) >= 2:
+        return key[:suffix.start()], int(suffix[1])
+    return key, 1
+
+
+def _init_round_marks(db):
+    # Existing installations already have mx_rounds. Keep their current number and all rows.
+    cols = {r[1] for r in db.execute('PRAGMA table_info(mx_rounds)')}
+    for field in ('last_peh', 'started'):
+        if field not in cols:
+            db.execute(f'ALTER TABLE mx_rounds ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0')
+    db.execute("""CREATE TABLE IF NOT EXISTS mx_peh_marks (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, name TEXT NOT NULL,
+        recorded TEXT NOT NULL, UNIQUE(room,name))""")
+    # Only the existing authenticated, deduplicated เปะ handler inserts into peh_history.
+    # Keep the latest marker independently of subsequent public history edits and deletes.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='mx_peh_added'").fetchone():
+        db.execute("""INSERT OR IGNORE INTO mx_peh_marks(room,name,recorded)
+                      SELECT room,name,max(recorded) FROM peh_history
+                      WHERE recorded >= date('now','+7 hours') GROUP BY room,name""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS mx_peh_added AFTER INSERT ON peh_history
+            BEGIN
+                INSERT OR REPLACE INTO mx_peh_marks(room,name,recorded)
+                SELECT NEW.room, NEW.name, NEW.recorded
+                WHERE NOT EXISTS (SELECT 1 FROM mx_peh_marks
+                    WHERE room=NEW.room AND name=NEW.name AND recorded>NEW.recorded);
+            END""")
+
+
+def _peh_marks(db,room,stamp):
     from datetime import datetime
-    day = _round_day(stamp)
-    retained = {_norm(n) for n in json.loads(active['camps'])} if active else set()
-    prior = {r['camp_key']: r for r in db.execute(
-        'SELECT camp_key,day,number FROM mx_rounds WHERE room=?', (room,))}
-    board = json.loads(_board_row(db)['body'])
-    opened = {_norm(t['title']) for t in board['tables']}
-    closed = set()
-    for t in board['history']:
+    marks = {}
+    for row in db.execute('SELECT seq,name,recorded FROM mx_peh_marks WHERE room=?',(room,)):
         try:
-            when = datetime.fromisoformat(t['closedAtISO'].replace('Z','+00:00'))
-            if _round_day(int(when.timestamp()*1000)) == day:
-                closed.add(_norm(t['title']))
+            when = round(datetime.fromisoformat(row['recorded']).timestamp()*1000)
         except (ValueError,OverflowError,OSError):
             continue
-    closed -= opened
-    # A confirmed result from before midnight may not have been collected yet.
-    reserved = opened | {_norm(json.loads(r[0])['camp']) for r in db.execute('SELECT payload FROM mx_queue')}
-    for r in db.execute('SELECT payload FROM mx_review'):
-        reserved.update(_norm(n) for n in json.loads(r[0])['choices'])
+        if when > stamp or _round_day(when) != _round_day(stamp):
+            continue
+        name = re.sub(r'^ค่าย(?:\s*[:：]\s*|\s+)', '', row['name'].strip(_DECORATION))
+        key = _round_parts(_safe(name))[0]
+        marks[key] = max(marks.get(key,(0,0)), (when,row['seq']))
+    return marks
+
+
+def _opened_rounds(db):
+    opened = {}
+    def reserve(name):
+        key,number = _round_parts(name)
+        opened.setdefault(key,set()).add(number)
+    for t in json.loads(_board_row(db)['body'])['tables']:
+        reserve(t['title'])
+    for row in db.execute('SELECT payload FROM mx_queue'):
+        reserve(json.loads(row[0])['camp'])
+    for row in db.execute('SELECT payload FROM mx_review'):
+        for title in json.loads(row[0])['choices']:
+            reserve(title)
+    return opened
+
+
+def _assign_rounds(db, room, active, stamp, names, starts):
+    """Only a new เปะ followed by an announcement of that camp advances the round."""
+    day = _round_day(stamp)
+    prior = {r['camp_key']: r for r in db.execute('SELECT * FROM mx_rounds WHERE room=?',(room,))}
+    marks = _peh_marks(db,room,stamp)
+    opened = _opened_rounds(db)
     changed = set()
     for name in names:
         k = _norm(name)
         old = prior.get(k)
-        # Carry over an active list from a version that did not yet track round numbers.
-        previous_day = old['day'] if old else _round_day(starts.get(k,stamp))
-        number = old['number'] if old else 1
-        if previous_day != day:
-            number = 1
-            while _norm(_round_title(name,number)) in reserved:
-                number += 1
+        occupied = opened.get(k,set())
+        same_day = old and old['day']==day
+        number = old['number'] if same_day else max(occupied,default=1)
+        started = (old['started'] or starts.get(k,0)) if same_day else 0
+        last = old['last_peh'] if same_day else 0
+        # An administrator may have consolidated old duplicate tables before the first peh.
+        if not last and occupied and number not in occupied:
+            number = max(occupied)
+        when,seq = marks.get(k,(0,0))
+        if old and old['day'] != day:
             changed.add(k)
-        elif old or k in retained:
-            # A new single-camp message is a new round even at the very same price.
-            # Extending a multi-camp list keeps its existing entries and open offers.
-            if len(names)==1 or k not in retained or (old and _norm(_round_title(name,number)) in closed):
+        if seq > last and when >= started:
+            # Several peh lines for one listing still end just that one round.
+            number += 1
+            while number in occupied:
                 number += 1
-                while _norm(_round_title(name,number)) in reserved:
-                    number += 1
-                changed.add(k)
-        db.execute("""INSERT INTO mx_rounds(room,camp_key,day,number) VALUES(?,?,?,?)
-                      ON CONFLICT(room,camp_key) DO UPDATE SET day=excluded.day, number=excluded.number""",
-                   (room,k,day,number))
+            last,started = seq,stamp
+            changed.add(k)
+        db.execute("""INSERT INTO mx_rounds(room,camp_key,day,number,last_peh,started)
+                      VALUES(?,?,?,?,?,?) ON CONFLICT(room,camp_key) DO UPDATE SET
+                      day=excluded.day, number=excluded.number, last_peh=excluded.last_peh,
+                      started=excluded.started""",(room,k,day,number,last,started or stamp))
     return changed
 
 
-def _display_camp(db,room,name):
-    row = db.execute("SELECT number FROM mx_rounds WHERE room=? AND camp_key=?",
-                     (room,_norm(name))).fetchone()
-    return _round_title(name,row[0]) if row else name
-
+def _display_camp(index, name):
+    return _round_title(name, index.get(_norm(name),1))
 
 
 def _apply_announcement(db,room,active,uid,mid,stamp,names):
@@ -673,7 +720,7 @@ def _apply_announcement(db,room,active,uid,mid,stamp,names):
 
 
 def _read_offer(text, camps):
-    text = text.strip()
+    text = re.sub(r'(?<!\d)\d{1,3}(?:,\d{3})+(?![\d,])',lambda m:m[0].replace(',',''),text.strip())
     choices = []
     if camps:
         pair = find_camp_in_text(text,camps)
@@ -767,13 +814,14 @@ def _resolve(db, room, owner, child, parent):
     if post['side']!='ชนะ':
         a,b = b,a
     # Freeze the title before queuing, even if the dashboard is closed.
-    camp = _display_camp(db,room,post['camp'])
+    index = dict(db.execute("SELECT camp_key,number FROM mx_rounds WHERE room=?",(room,)))
+    camp = _display_camp(index,post['camp'])
     price = post['label'].format(amount) + ' ' + camp
     payload = dict(camp=camp,chaser=a,holder=b,price=price,amount=amount)
     event = hashlib.sha256((room+'|'+mid).encode()).hexdigest()
     choices = db.execute("SELECT names FROM mx_candidates WHERE room=? AND mid=?",(room,pid)).fetchone()
     if choices:
-        payload.update(choices=[_display_camp(db,room,n) for n in json.loads(choices[0])],play=post['label'].format(amount))
+        payload.update(choices=[_display_camp(index,n) for n in json.loads(choices[0])],play=post['label'].format(amount))
         db.execute("INSERT INTO mx_review(owner,event,payload) VALUES(?,?,?)",
                    (owner,event,json.dumps(payload,ensure_ascii=False)))
     else:
@@ -853,8 +901,11 @@ def _control(db, room, active, uid, mid, stamp, command):
     names = json.loads(active['camps']) if active else []
     if not camp:
         names = []
-    elif not any(_norm(n)==_norm(camp) for n in names):
-        names.append(camp)
+    else:
+        if not any(_norm(n)==_norm(camp) for n in names):
+            names.append(camp)
+        _apply_announcement(db,room,active,uid,mid,stamp,names)
+        return
     db.execute("""INSERT INTO mx_rooms(room,owner,opened,camps) VALUES (?,?,?,?)
                   ON CONFLICT(room) DO UPDATE SET camps=excluded.camps""",
                (room,uid,stamp,json.dumps(names,ensure_ascii=False)))
@@ -866,7 +917,7 @@ def _private(db, uid, text, issue):
         rooms = db.execute("SELECT room FROM mx_rooms WHERE owner=?",(uid,)).fetchall()
         for row in rooms:
             _close_room(db,row[0],int(time.time()*1000))
-        return 'หยุดจับคู่ในกลุ่มของคุณแล้ว ประกาศรายชื่อค่ายครั้งถัดไปจะเริ่มรอบใหม่'
+        return 'หยุดจับคู่ในกลุ่มของคุณแล้ว ประกาศอีกครั้งเพื่อเปิดจับคู่ ค่ายที่เปะแล้วจะเริ่มรอบถัดไป'
     if text=='ยกเลิกเชื่อมเว็บ':
         db.execute("DELETE FROM history_access WHERE uid=? AND (purpose='mx-login' OR purpose LIKE 'mx-session:%')",(uid,))
         return 'ยกเลิกการเชื่อมเว็บแล้ว'
@@ -1115,6 +1166,33 @@ def _snapshot(db):
     return _board_row(db)
 
 
+def _profit_change(board, change):
+    if not isinstance(change, dict):
+        raise ValueError('invalid change')
+    if change.get('kind') == 'clearProfit':
+        for record in board['history']:
+            record['profitCleared'] = 1
+        return
+    if change.get('kind') != 'close' or type(change['draw']) is not bool:
+        raise ValueError('invalid close')
+    table = next((t for t in board['tables'] if t['id'] == change['id']), None)
+    if table is None:
+        raise ValueError('camp not open')
+    board['tables'].remove(table)
+    if change['draw']:
+        if change['profit'] != 0 or change['archive'] is not None:
+            raise ValueError('invalid draw')
+        for row in table['rows']:
+            row[3] = ''
+    table.update(profit=change['profit'], timestamp=change['timestamp'], closedAtISO=change['closedAtISO'])
+    board['history'].append(table)
+    archive = change['archive']
+    if archive is not None:
+        if not isinstance(archive, dict) or archive['title'] != table['title'] or archive['closedAtISO'] != table['closedAtISO']:
+            raise ValueError('invalid archive')
+        board['fees'].append(archive)
+
+
 def _validate_board(board):
     # Only the documented fields can be persisted. In particular no arbitrary
     # attributes may reach the original application's history/print templates.
@@ -1276,7 +1354,7 @@ def install(app,get_db,issue,lookup):
             rev=data.get('revision',-1)
             if type(rev) is not int:
                 return api(400)
-            if action=='save':
+            if action=='save' and 'change' not in data:
                 try:
                     _validate_board(data['board'])
                 except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
@@ -1291,7 +1369,18 @@ def install(app,get_db,issue,lookup):
             if actual!=rev:
                 result['board']=json.loads(_board_row(db)['body'])
             elif action=='save':
-                _save_board(db,data['board'])
+                if 'change' in data:
+                    if 'board' in data:
+                        return api(400)
+                    board=json.loads(_board_row(db)['body'])
+                    try:
+                        _profit_change(board, data['change'])
+                        _validate_board(board)
+                    except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
+                        return api(422)
+                else:
+                    board=data['board']
+                _save_board(db,board)
                 result.update(revision=actual+1,saved=True)
             row=db.execute('SELECT event,payload FROM mx_review ORDER BY rowid LIMIT 1').fetchone()
             result['review']=dict(id=row[0],**json.loads(row[1])) if row else None
