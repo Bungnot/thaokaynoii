@@ -957,6 +957,11 @@ function setTheme(v){
 function report(flag,text){
     $('status').dataset.flag=flag;
     $('status').querySelector('span').textContent=text;
+    if(flag==='ok')lastIssue='';
+    const more=$('list').querySelector('[data-act="sync"] .sub');
+    if(more&&more.textContent!==text)more.textContent=text;
+    const status=$('sync-detail');
+    if(status)status.textContent=lastIssue||text;
 }
 // Preserve each original close and its profit. Only the running total starts over.
 const profitTotal=()=>mxCurrent.history.reduce((n,t)=>t.profitCleared===1?n:n+t.profit,0);
@@ -1328,22 +1333,50 @@ function refreshNow(){
     if(!busy)schedule(0);
 }
 let session=!demo, modeText=demo?'ตัวอย่าง':'กำลังเชื่อม',busy=false,timer=0,roomCount=0,choosing=false;
+// Keep the feed on this origin and use the same Fetch mode as /table/login.
+// WebKit and Firefox send Origin: null for POST in mode "same-origin" under
+// Referrer-Policy: no-referrer. The server deliberately rejects such requests.
 async function api(action,fields={},persist=false){
-        const controller=new AbortController(), deadline=setTimeout(()=>controller.abort(),15000);
-        try{
-            const body=JSON.stringify({action,...fields});
-            const res=await fetch('/table/feed',{
-                method:'POST',mode:'same-origin',credentials:'same-origin',cache:'no-store',redirect:'error',
-                signal:controller.signal,headers:{'X-Table-Scope':adminScope,'Content-Type':'application/json'},
-                body,keepalive:persist && new Blob([body]).size<=60000
-            });
-            if(res.status===401){session=null;location.replace('/table');throw Error('auth');}
-            if(res.status===422||res.status===413) throw Error('invalid');
-            if(!res.ok && !(res.status===409 && action==='save')) throw Error('offline');
-            return await res.json();
-        } finally {clearTimeout(deadline);}
+    const controller=new AbortController();
+    const deadline=setTimeout(()=>controller.abort(),15000);
+    try{
+        const body=JSON.stringify({action,...fields});
+        const res=await fetch(location.origin+'/table/feed',{
+            method:'POST',mode:'cors',credentials:'same-origin',cache:'no-store',redirect:'error',
+            signal:controller.signal,headers:{'X-Table-Scope':adminScope,'Content-Type':'application/json'},
+            body,keepalive:persist && new Blob([body]).size<=60000
+        });
+        if(res.status===401){session=null;location.replace('/table');}
+        if(!res.ok && !(res.status===409 && action==='save')){
+            throw Object.assign(Error('http'),{status:res.status});
+        }
+        const result=await res.json();
+        if(!result||typeof result!=='object'||Array.isArray(result)||
+            ((action==='save'||action==='read')&&!Number.isSafeInteger(result.revision)))throw Error('response');
+        return result;
+    }catch(e){
+        if(controller.signal.aborted)throw Error('timeout');
+        if(e instanceof TypeError)throw Error('transport');
+        throw e;
+    }finally{clearTimeout(deadline);}
+}
+let lastIssue='';
+function reportIssue(e){
+    const code=e.status;
+    let label='ซิงก์ไม่ได้',detail='ตรวจข้อมูลล่าสุดก่อนทำรายการอีกครั้ง';
+    if(code===401){label='หมดเวลา';detail='กรุณาเข้าสู่ระบบอีกครั้ง (401)';}
+    else if(code===403){label='ถูกปฏิเสธ';detail='เซิร์ฟเวอร์ปฏิเสธคำขอ (403) ให้เปิดเว็บจากลิงก์ของบอทอีกครั้ง';}
+    else if(code===413||code===422){label='บันทึกไม่ได้';detail=code===413?'ข้อมูลมีขนาดใหญ่เกินไป (413)':'กรุณาตรวจข้อมูลที่กรอก (422)';}
+    else if(code){detail='เซิร์ฟเวอร์ตอบกลับด้วยรหัส '+code+' กรุณาลองอีกครั้ง';}
+    else if(e.message==='timeout'){detail='เซิร์ฟเวอร์ตอบช้า กรุณาตรวจรายการล่าสุดก่อนลองอีกครั้ง';}
+    else if(e.message==='transport'){
+        if(navigator.onLine===false){label='ออฟไลน์';detail='กรุณาตรวจการเชื่อมต่ออินเทอร์เน็ต';}
+        else detail='ติดต่อเซิร์ฟเวอร์ไม่ได้ กรุณาลองรีเฟรชอีกครั้ง';
     }
-    
+    lastIssue=detail;
+    modeText=label;report('bad',label);
+    return detail;
+}
 const dirty=()=>mxCurrent!==mxBase&&!mxEqual(mxCurrent,mxBase);
 function schedule(delay){
     clearTimeout(timer);
@@ -1403,7 +1436,7 @@ async function commitShared(change,apply,message,expand=null){
             const fields=usePatch?{change}:{board:draft};
             const result=await api('save',{revision:mxRevision,...fields},true);
             if(result.saved!==true||result.revision!==mxRevision+1){
-                if(!result.board)throw Error('offline');
+                if(!result.board)throw Error('response');
                 dismiss();toast('ข้อมูลเปลี่ยนแล้ว กรุณาตรวจรายการล่าสุดก่อนยืนยันอีกครั้ง');
                 return;
             }
@@ -1416,10 +1449,7 @@ async function commitShared(change,apply,message,expand=null){
         if(draft.tables.length&&!draft.tables.some(x=>openIds.has(x.id)))openIds.add(draft.tables[0].id);
         dismiss();render();toast(message);
     }catch(e){
-        const invalid=e.message==='invalid';
-        modeText=invalid?'บันทึกไม่ได้':'ออฟไลน์';
-        report('bad',modeText);
-        fail(invalid?'บันทึกไม่สำเร็จ กรุณาตรวจข้อมูลหรือติดต่อผู้ดูแล':'ยังยืนยันการบันทึกไม่ได้ กรุณาตรวจอินเทอร์เน็ตและประวัติก่อนลองอีกครั้ง');
+        fail('ยังยืนยันการบันทึกไม่ได้ '+reportIssue(e));
     }finally{
         committing=false;busy=false;
         buttons.forEach(btn=>btn.disabled=false);
@@ -1481,11 +1511,11 @@ async function syncBoard(version,writing){
         if(dirty()){report('wait','กำลังบันทึก');delay=80;}else report('ok',modeText);
     }catch(e){
         if(version!==syncVersion)return;
-        modeText=e.message==='invalid'?'บันทึกไม่ได้':'ออฟไลน์';
-        report('bad',modeText);delay=4200;
+        const detail=reportIssue(e);
+        delay=4200;
         if(refreshPending){
             setRefreshing(false);
-            toast(e.message==='invalid'?'ยังบันทึกไม่ได้ กรุณาตรวจรายการก่อนรีเฟรช':'รีเฟรชไม่สำเร็จ กรุณาตรวจการเชื่อมต่อแล้วลองอีกครั้ง');
+            toast((writing?'ยังบันทึกไม่ได้ ':'รีเฟรชไม่สำเร็จ ')+detail);
         }
     }finally{
         if(version===syncVersion){busy=false;schedule(refreshPending?0:delay);}
@@ -1498,7 +1528,7 @@ window.addEventListener('beforeunload',e=>{if(session&&(committing||dirty())){e.
 function syncSheet(){
     sheet('ตารางร่วมของแอดมิน',demo?
         '<p>ข้อมูลตัวอย่างจะบันทึกไว้ในเบราว์เซอร์นี้เท่านั้น แยกจากเว็บจริง หากต้องการคืนชุดเริ่มต้นให้เลือก เพิ่มเติม → เริ่มตัวอย่างใหม่</p>':
-        `<div class="stack"><b>${modeText} · ${roomCount} กลุ่มที่เปิดจับคู่</b><div class="sub">${dirty()?'มีการเปลี่ยนแปลงที่ยังไม่บันทึก กรุณาเปิดหน้านี้ไว้จนกว่าจะออนไลน์':'แอดมินทุกเครื่องใช้ตารางเดียวกัน ระบบตรวจรายการใหม่อัตโนมัติ'}</div>
+        `<div class="stack"><b id="sync-detail">${esc(lastIssue||modeText)}</b><div>${roomCount} กลุ่มที่เปิดจับคู่</div><div class="sub">${dirty()?'มีการเปลี่ยนแปลงที่ยังไม่บันทึก กรุณาเปิดหน้านี้ไว้จนกว่าจะออนไลน์':'แอดมินทุกเครื่องใช้ตารางเดียวกัน ระบบตรวจรายการใหม่อัตโนมัติ'}</div>
         ${btn('retry','ตรวจสอบอีกครั้ง','outline','reset')}${btn('logout','ออกจากระบบเครื่องนี้','quiet')}</div>`);
 }
 function timerForm(t){
@@ -1722,7 +1752,10 @@ document.addEventListener('click',async e=>{
         case 'logout':
             if(dirty()||demo)return fail('กรุณารอให้บันทึกเรียบร้อย');
             confirmBox('ออกจากระบบ','เครื่องนี้จะต้องใช้รหัสใหม่เพื่อเข้าตาราง','ออกจากระบบ',async()=>{
-                try{await api('disconnect');session=false;location.replace('/table');}catch{fail('ออกจากระบบไม่ได้ กรุณาลองใหม่');}
+                const submit=$('sheet').querySelector('[data-act=ok]');
+                submit.disabled=true;
+                try{await api('disconnect');session=false;location.replace('/table');}
+                catch(e){submit.disabled=false;fail('ออกจากระบบไม่ได้ '+reportIssue(e));}
             });break;
     }
 });
