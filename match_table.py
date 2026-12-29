@@ -1169,6 +1169,13 @@ def _snapshot(db):
 def _profit_change(board, change):
     if not isinstance(change, dict):
         raise ValueError('invalid change')
+    if change == {'kind':'clearBoard'}:
+        board['tables'] = []
+        board['history'] = []
+        return
+    if change == {'kind':'clearFees'}:
+        board['fees'] = []
+        return
     if change.get('kind') == 'clearProfit':
         for record in board['history']:
             record['profitCleared'] = 1
@@ -1287,7 +1294,7 @@ def install(app,get_db,issue,lookup):
             snapshot=_snapshot(db)
         with app.open_resource('table.html','rb') as source:
             html=source.read().decode('utf-8')
-        initial=json.dumps({'revision':snapshot['revision'],'board':json.loads(snapshot['body'])},
+        initial=json.dumps({'directSaves':True,'revision':snapshot['revision'],'board':json.loads(snapshot['body'])},
                            ensure_ascii=True,separators=(',',':')).replace('<',r'\u003c')
         return page(html.replace('__MX_STORE__',scope(uid)).replace('__MX_INITIAL__',initial))
 
